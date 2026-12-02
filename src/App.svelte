@@ -4748,6 +4748,7 @@
               state={setState}
               lockReason={fgLock.reason}
               onSwitch={setStore.switchTo}
+              onAdd={setStore.addToActive}
               onUpdate={setStore.updateFromCurrent}
               onDelete={setStore.remove}
               onShare={openShare}

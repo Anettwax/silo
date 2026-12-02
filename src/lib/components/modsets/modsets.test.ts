@@ -3,7 +3,7 @@
 // without a click), a Multiplayer check file is checked on click, and the one Share dialog's
 // three ways (link, .silo file, Multiplayer check file).
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { AppError } from "../../errors";
 import { tick } from "svelte";
 
@@ -476,6 +476,7 @@ describe("My sets", () => {
       library: new Set(["A", "B", "C"]),
       state: { kind: "set" as const, id: 1, name: "Harvest 2026" },
       onSwitch: vi.fn(),
+      onAdd: vi.fn(),
       onUpdate: vi.fn(),
       onDelete: vi.fn(),
       onShare: vi.fn(),
@@ -519,6 +520,28 @@ describe("My sets", () => {
     expect(p.onUpdate).toHaveBeenCalledWith(sets[0]);
     await fireEvent.click(screen.getByRole("button", { name: "Save as new" }));
     expect(p.onSaveCurrent).toHaveBeenCalled();
+  });
+
+  it("each set's menu has Add to active mods, disabled when every mod is on or the library changes", async () => {
+    const p = mySets();
+    const menuOf = async (name: string) => {
+      await fireEvent.click(screen.getByRole("button", { name: `More for ${name}` }));
+      return within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Add to active mods" });
+    };
+    // Harvest 2026's mods are all on.
+    expect(await menuOf("Harvest 2026")).toHaveAttribute("aria-disabled", "true");
+    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    const item = await menuOf("Forestry weekend");
+    expect(item).not.toHaveAttribute("aria-disabled");
+    await fireEvent.click(item);
+    expect(p.onAdd).toHaveBeenCalledWith(sets[1]);
+  });
+
+  it("Add to active mods is on automatic sets too, and off while the library changes", async () => {
+    mySets({ active: new Set(["B"]), lockReason: "Silo is organizing your library" });
+    await fireEvent.click(screen.getByRole("button", { name: "More for Before Forestry weekend" }));
+    const item = within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Add to active mods" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
   });
 
   it("an empty list explains what a set is", () => {

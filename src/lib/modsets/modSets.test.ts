@@ -4,6 +4,10 @@ import { describe, expect, it } from "vitest";
 import type { Loadout, Savegame } from "../types";
 import {
   activeSetLine,
+  addBlockedReason,
+  addedMods,
+  addSnapshotNameFor,
+  addSummary,
   activeSetState,
   afterSwitch,
   compareSet,
@@ -217,5 +221,52 @@ describe("last-applied storage", () => {
     };
     expect(loadLastApplied(bad)).toBeNull();
     expect(() => storeLastApplied(last(1, "x"), bad)).not.toThrow();
+  });
+});
+
+describe("Add to active mods", () => {
+  it("adds the set's mods to the active ones and drops none", () => {
+    expect(addedMods(new Set(["A", "B"]), ["B", "C"])).toEqual(["A", "B", "C"]);
+    expect(addedMods([], ["C"])).toEqual(["C"]);
+  });
+
+  it("names its snapshot Before adding …", () => {
+    expect(addSnapshotNameFor({ name: "Tractors" })).toBe("Before adding Tractors");
+  });
+
+  it("is blocked by a library change, or when every mod of the set is already on", () => {
+    const active = new Set(["A", "B", "C"]);
+    expect(addBlockedReason(compareSet(["A", "D"], active, new Set(["A", "B", "C", "D"])), "")).toBeNull();
+    expect(addBlockedReason(compareSet(["A", "D"], active), "Silo is organizing your library")).toBe(
+      "Silo is organizing your library",
+    );
+    expect(addBlockedReason(compareSet(["A"], active), "")).toBe("Every mod of this set is already on");
+    expect(addBlockedReason(compareSet(["A", "Z"], active, new Set(["A", "B", "C"])), "")).toBe(
+      "Every mod of this set that's in your library is already on",
+    );
+  });
+
+  it("asks to turn on the mods, parks nothing, and counts those not in your library", () => {
+    const on = Array.from({ length: 35 }, (_, i) => `M${i}`);
+    const sum = addSummary("Tractors", on, 2, (t) => `Mod ${t}`, "Before adding Tractors");
+    expect(sum.title).toBe("Turn on 35 mods from Tractors?");
+    expect(sum.body).toBe(
+      "Nothing is parked. 2 mods in this set aren't in your library, so they stay off until you get them." +
+        " Silo saves your current mods as “Before adding Tractors” so you can switch back.",
+    );
+    expect(sum.facts).toEqual([
+      { label: "Turn on", value: "35 mods" },
+      { label: "Park", value: "0 mods" },
+      { label: "Not in your library", value: "2 mods" },
+    ]);
+    expect(sum.list).toHaveLength(35);
+    expect(sum.list[0]).toBe("Turn on: Mod M0");
+    const one = addSummary("Tractors", ["A"], 0, (t) => t, null);
+    expect(one.title).toBe("Turn on 1 mod from Tractors?");
+    expect(one.body).toBe("Nothing is parked.");
+    expect(one.facts.map((f) => f.label)).toEqual(["Turn on", "Park"]);
+    const many = addSummary("Big", Array.from({ length: 60 }, (_, i) => `M${i}`), 0, (t) => t, null);
+    expect(many.list).toHaveLength(51);
+    expect(many.list[50]).toBe("…and 10 more");
   });
 });

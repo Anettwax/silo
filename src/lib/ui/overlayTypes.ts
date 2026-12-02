@@ -21,4 +21,6 @@ export interface MenuItem {
   shortcut?: string;
   /** The item's aria-keyshortcuts value, e.g. "Control+D" (the key itself is wired elsewhere). */
   keyshortcuts?: string;
+  /** Tooltip, e.g. why the item is disabled. */
+  title?: string;
 }

@@ -63,6 +63,74 @@ beforeEach(() => {
   vi.mocked(ask).mockResolvedValue(true);
 });
 
+describe("addToActive", () => {
+  const tractors: Loadout = { id: 3, name: "Tractors", mods: ["B", "C", "D", "Z"], kind: "user", createdAt: null };
+
+  it("turns on the set's mods, parks none, saves Before adding and keeps the last-applied set", async () => {
+    const t = setup();
+    vi.mocked(getLoadouts).mockResolvedValue([harvest, forestry, tractors]);
+    await t.store.load();
+    await t.store.switchTo(harvest); // already on it: Harvest is remembered
+    const before = t.store.lastApplied;
+    expect(before).toEqual(expect.objectContaining({ id: 1, name: "Harvest 2026" }));
+    await t.store.addToActive(tractors);
+    const opts = vi.mocked(ask).mock.calls[0][0];
+    expect(opts.title).toBe("Turn on 2 mods from Tractors?");
+    expect(opts.body).toContain("Nothing is parked.");
+    expect(opts.body).toContain("1 mod in this set isn't in your library");
+    expect(opts.body).toContain("“Before adding Tractors”");
+    expect(opts.list).toEqual(["Turn on: Mod C", "Turn on: Mod D"]);
+    expect(opts.confirm).toBe("Turn on");
+    const [target, label] = t.setActiveSetTo.mock.calls[0];
+    // Never parks: everything that was on stays in the target.
+    expect(target).toEqual(expect.arrayContaining(["A", "B"]));
+    expect(new Set(target)).toEqual(new Set(["A", "B", "C", "D", "Z"]));
+    expect(label).toBe("Adding Tractors");
+    expect(saveAutoSnapshot).toHaveBeenCalledWith("Before adding Tractors", ["A", "B"]);
+    expect(saveLoadout).not.toHaveBeenCalled();
+    expect(t.undo.offer).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Turned on 2 mods from Tractors.", previous: ["A", "B"] }),
+    );
+    // The added set isn't recorded: the active mods read "Custom: N changes since Harvest 2026".
+    expect(t.store.lastApplied).toEqual(before);
+    expect(t.store.state).toEqual(expect.objectContaining({ kind: "custom", id: 1, name: "Harvest 2026" }));
+  });
+
+  it("unions with the active mods read after the wait for a scan", async () => {
+    const t = setup();
+    await t.store.load();
+    const live = t.active() as Set<string>;
+    t.settle.mockImplementation(async () => {
+      live.add("E"); // a scan turned E on meanwhile
+      return true;
+    });
+    await t.store.addToActive(forestry);
+    expect(new Set(t.setActiveSetTo.mock.calls[0][0])).toEqual(new Set(["A", "B", "E", "C", "D", "Z"]));
+  });
+
+  it("does nothing when every mod of the set is already on", async () => {
+    const t = setup(["A", "B", "C"]);
+    await t.store.load();
+    await t.store.addToActive(harvest);
+    expect(ask).not.toHaveBeenCalled();
+    expect(t.setActiveSetTo).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith({ message: "Every mod of Harvest 2026 is already on." });
+  });
+
+  it("changes nothing when cancelled, and saves nothing when the write was refused", async () => {
+    const t = setup();
+    await t.store.load();
+    vi.mocked(ask).mockResolvedValueOnce(false);
+    await t.store.addToActive(forestry);
+    expect(t.setActiveSetTo).not.toHaveBeenCalled();
+    t.setActiveSetTo.mockResolvedValueOnce(null);
+    await t.store.addToActive(forestry);
+    expect(saveAutoSnapshot).not.toHaveBeenCalled();
+    expect(t.undo.offer).not.toHaveBeenCalled();
+    expect(t.store.lastApplied).toBeNull();
+  });
+});
+
 describe("switchTo", () => {
   it("Undo expects what the switch left, including a mod Silo couldn't park", async () => {
     const t = setup(["A", "B", "F"], ["A", "B", "C", "D", "F"]);

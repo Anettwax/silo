@@ -8,7 +8,14 @@
   import type { MenuItem } from "../../ui/overlayTypes";
   import type { Loadout } from "../../types";
   import { formatCount, plural } from "../../plural";
-  import { compareSet, shortDate, sortSets, type ActiveSetState } from "../../modsets/modSets";
+  import {
+    addBlockedReason,
+    compareSet,
+    shortDate,
+    sortSets,
+    type ActiveSetState,
+    type SetComparison,
+  } from "../../modsets/modSets";
   import type { Snippet } from "svelte";
 
   interface Props {
@@ -20,6 +27,8 @@
     /** Why sets can't be saved, replaced or deleted now (a foreground library change), or "". */
     lockReason?: string;
     onSwitch: (set: Loadout) => void;
+    /** "Add to active mods": turn on the set's mods that are off, parking nothing. */
+    onAdd: (set: Loadout) => void;
     onUpdate: (set: Loadout) => void;
     onDelete: (set: Loadout) => void;
     onShare: (name: string, mods: string[]) => void;
@@ -36,6 +45,7 @@
     state,
     lockReason = "",
     onSwitch,
+    onAdd,
     onUpdate,
     onDelete,
     onShare,
@@ -54,21 +64,32 @@
   /** Only a set you saved can take your edits; an automatic one would be pruned later. */
   const canUpdateCurrent = $derived(currentSet?.kind === "user");
 
-  function menuFor(set: Loadout): MenuItem[] {
+  function menuFor(set: Loadout, cmp: SetComparison): MenuItem[] {
     const lock = !!lockReason;
+    const addBlocked = addBlockedReason(cmp, lockReason);
+    const add: MenuItem = {
+      id: "add",
+      label: "Add to active mods",
+      icon: "modSets",
+      disabled: addBlocked !== null,
+      title: addBlocked ?? undefined,
+    };
     if (set.kind === "auto")
       return [
+        add,
         { id: "share", label: "Share…", icon: "share" },
         { id: "delete", label: "Delete", icon: "close", danger: true, disabled: lock, separatorBefore: true },
       ];
     return [
+      add,
       { id: "update", label: "Update from current mods", icon: "rescan", disabled: lock || active.size === 0 },
       { id: "share", label: "Share…", icon: "share" },
       { id: "delete", label: "Delete", icon: "close", danger: true, disabled: lock, separatorBefore: true },
     ];
   }
   function onMenu(set: Loadout, id: string) {
-    if (id === "update") onUpdate(set);
+    if (id === "add") onAdd(set);
+    else if (id === "update") onUpdate(set);
     else if (id === "share") onShare(set.name, set.mods);
     else if (id === "delete") onDelete(set);
   }
@@ -162,7 +183,7 @@
                 iconOnly
                 variant="ghost"
                 size="sm"
-                items={menuFor(set)}
+                items={menuFor(set, cmp)}
                 onselect={(id) => onMenu(set, id)}
               />
             </td>

@@ -14,6 +14,9 @@ import { switchMessage, type SwitchUndo } from "../state/switchUndo";
 import type { Loadout, Savegame } from "../types";
 import {
   activeSetState,
+  addedMods,
+  addSnapshotNameFor,
+  addSummary,
   afterSwitch,
   loadLastApplied,
   savedAs,
@@ -63,6 +66,9 @@ export interface ModSets {
   load(): Promise<void>;
   /** Confirm with the diff, switch, save a "Before …" snapshot, offer Undo. */
   switchTo(set: Loadout): Promise<void>;
+  /** "Add to active mods": confirm, turn on the set's mods that are off and park nothing, save a
+   *  "Before adding …" snapshot, offer Undo. The last-applied set stays as it was. */
+  addToActive(set: Loadout): Promise<void>;
   /** "Save current mods as a set" (name prompt; a duplicate name offers Replace). */
   saveCurrent(): Promise<void>;
   /** "Update from current mods": replace a set's mods with the active ones, with Undo. */
@@ -164,23 +170,31 @@ export function createModSets(deps: ModSetsDeps): ModSets {
    * Switch the active set (already confirmed): apply, then save the "Before …" snapshot of what
    * was active, remember the new set, and offer Undo. Nothing is saved when the write was refused.
    * @param name what the toast calls it
-   * @param mods the mods to make active
+   * @param mods the mods to make active, or a function of the active mods read after the wait
+   *   for a scan (Add's union, so it never parks one)
    * @param snapshotName the snapshot's name
    * @param target resolves the set switched to, after the switch applied (a savegame's set is
-   *   saved only then)
+   *   saved only then); null remembers nothing (Add keeps the last-applied set)
+   * @param wording the progress label and toast messages (a switch's by default)
    */
   async function perform(
     name: string,
-    mods: string[],
+    mods: string[] | ((active: string[]) => string[]),
     snapshotName: string,
     target: () => Promise<{ id: number; name: string; kind: Loadout["kind"] } | null>,
+    wording: { label: string; done: string; problems: string } = {
+      label: `Switching to ${name}`,
+      done: `Switched to ${name}.`,
+      problems: `Switch to ${name} finished with problems.`,
+    },
   ) {
     deps.undo.dismiss();
     // The snapshot and Undo keep the active mods from before: not while a scan may replace them.
     if (!(await deps.settle())) return;
     const previous = [...deps.active()];
     const was = currentState();
-    const clean = await deps.setActiveSetTo(mods, `Switching to ${name}`);
+    const want = typeof mods === "function" ? mods(previous) : mods;
+    const clean = await deps.setActiveSetTo(want, wording.label);
     // Refused, or failed with nothing changed (said so): no snapshot, not remembered, no Undo.
     if (clean === null) return;
     // What the switch left (mods Silo couldn't park stay on), so Undo's staleness check holds.
@@ -202,7 +216,7 @@ export function createModSets(deps: ModSetsDeps): ModSets {
     }
     await reload();
     deps.undo.offer({
-      message: clean ? `Switched to ${name}.` : `Switch to ${name} finished with problems.`,
+      message: clean ? wording.done : wording.problems,
       tone: clean ? "neutral" : "warn",
       previous,
       expected: left,
@@ -232,6 +246,25 @@ export function createModSets(deps: ModSetsDeps): ModSets {
     )
       return;
     await perform(set.name, set.mods, snapshotName, async () => set);
+  }
+
+  async function addToActive(set: Loadout) {
+    // The confirmation's list is from the active mods: not while a scan may replace them.
+    if (!(await deps.settle())) return;
+    // Only the set's mods: `off` is ignored, nothing is parked.
+    const diff = activeSetDiff([...deps.active()], set.mods, deps.library());
+    if (diff.on.length === 0) {
+      toast({ message: `Every mod of ${set.name} is already on.` });
+      return;
+    }
+    const snapshotName = addSnapshotNameFor(set);
+    const sum = addSummary(set.name, diff.on, diff.missing.length, deps.title, deps.active().size ? snapshotName : null);
+    if (!(await ask({ ...sum, confirm: "Turn on" }))) return;
+    await perform(set.name, (active) => addedMods(active, set.mods), snapshotName, async () => null, {
+      label: `Adding ${set.name}`,
+      done: `Turned on ${modsCount(diff.on.length)} from ${set.name}.`,
+      problems: `Adding ${set.name} finished with problems.`,
+    });
   }
 
   /**
@@ -561,6 +594,7 @@ export function createModSets(deps: ModSetsDeps): ModSets {
     },
     load,
     switchTo,
+    addToActive,
     saveCurrent,
     updateFromCurrent,
     remove,

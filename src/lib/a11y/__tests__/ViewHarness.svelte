@@ -136,6 +136,7 @@
     {library}
     state={{ kind: "set", id: 1, name: "Harvest 2026" }}
     onSwitch={noop}
+    onAdd={noop}
     onUpdate={noop}
     onDelete={noop}
     onShare={noop}

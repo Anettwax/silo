@@ -151,6 +151,7 @@
       class:danger={item.danger}
       aria-disabled={item.disabled ? "true" : undefined}
       aria-keyshortcuts={item.keyshortcuts}
+      title={item.title}
       onclick={() => choose(item)}
     >
       <span class="icon">{#if item.icon}<Icon name={item.icon} size={16} />{/if}</span>

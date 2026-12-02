@@ -8,6 +8,7 @@
 import type { Loadout, Savegame } from "../types";
 import { activeSetDiff, type ActiveSetDiff } from "../loadoutSafety";
 import { formatCount, plural } from "../plural";
+import type { ConfirmFact } from "../ui";
 
 /** The set the user last switched to, remembered so one change doesn't forget it. */
 export interface LastApplied {
@@ -139,6 +140,70 @@ export function savedAs(set: { id: number; name: string }): LastApplied {
  */
 export function snapshotNameFor(target: { name: string; kind: Loadout["kind"] }): string {
   return target.kind === "auto" ? "Before switching back" : `Before ${target.name}`;
+}
+
+/**
+ * The active mods after "Add to active mods": every mod on now, plus the set's. Nothing is parked.
+ * @param active tech names active now
+ * @param mods the set's tech names
+ */
+export function addedMods(active: Iterable<string>, mods: readonly string[]): string[] {
+  return [...new Set([...active, ...mods])];
+}
+
+/** The automatic snapshot's name before adding `target`'s mods: "Before adding Tractors". */
+export function addSnapshotNameFor(target: { name: string }): string {
+  return `Before adding ${target.name}`;
+}
+
+/**
+ * Why "Add to active mods" can't run for a set now, or null when it can.
+ * @param cmp the set compared with the active mods (compareSet)
+ * @param lockReason why sets can't change now (a foreground library change), or ""
+ */
+export function addBlockedReason(cmp: SetComparison, lockReason: string): string | null {
+  if (lockReason) return lockReason;
+  if (cmp.diff.on.length > 0) return null;
+  return cmp.diff.missing.length > 0
+    ? "Every mod of this set that's in your library is already on"
+    : "Every mod of this set is already on";
+}
+
+/**
+ * Title, body, facts and list for the "Add to active mods" confirmation.
+ * @param name the set's name
+ * @param on the set's mods that turn on (off now, in the library)
+ * @param missingCount the set's mods that aren't in the library
+ * @param title display title for a tech name
+ * @param snapshotName the "Before adding …" snapshot Silo saves, or null when it won't save one
+ */
+export function addSummary(
+  name: string,
+  on: readonly string[],
+  missingCount: number,
+  title: (t: string) => string,
+  snapshotName: string | null,
+): { title: string; body: string; facts: ConfirmFact[]; list: string[] } {
+  const facts: ConfirmFact[] = [
+    { label: "Turn on", value: modsText(on.length) },
+    { label: "Park", value: modsText(0) },
+    ...(missingCount ? [{ label: "Not in your library", value: modsText(missingCount) }] : []),
+  ];
+  const list = on.slice(0, 50).map((t) => `Turn on: ${title(t)}`);
+  if (on.length > 50) list.push(`…and ${on.length - 50} more`);
+  let body = "Nothing is parked.";
+  if (missingCount)
+    body += plural(missingCount, {
+      one: " 1 mod in this set isn't in your library, so it stays off until you get it.",
+      other: ` ${modsText(missingCount)} in this set aren't in your library, so they stay off until you get them.`,
+    });
+  if (snapshotName) body += ` Silo saves your current mods as “${snapshotName}” so you can switch back.`;
+  return { title: `Turn on ${modsText(on.length)} from ${name}?`, body, facts, list };
+}
+
+/** "1 mod" / "1,204 mods". */
+function modsText(n: number): string {
+  return `${formatCount(n)} ${plural(n, { one: "mod", other: "mods" })}`;
 }
 
 /** Sets the user saved (by name, as loaded), then automatic snapshots, newest first. */

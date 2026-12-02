@@ -46,6 +46,9 @@ Beyond the MVP management layer above:
   Provenance, not antivirus — the moat, since no competitor holds a cross-source canonical-hash DB.
 - **Organize preview** — the manual Organize shows a read-only dry run (what moves where)
   before touching a file; dismissible for power users.
+- **Add to active mods** (My sets row menu) — combines sets: turns on a set's mods that are off
+  and parks nothing, through the same confirm → "Before adding …" snapshot → Undo path as Switch.
+  The last-applied set is kept, so the active line reads "Custom: N changes since <that set>".
 - **Mods folder selection** (`modsroot`, #162) — follows FS25's `modsDirectoryOverride`, lets the
   user pick any folder (optionally writing the override back, with a `.bak`), and keeps organize
   state per folder (`root` key on `organized` / `projection`). `allowed_roots()` returns the
