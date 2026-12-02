@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-12-02
+
+### Fixed
+
+- **Diagnose → Conflicts → Material types** now checks against the limit of the FS25 version you
+  have installed. Patch 1.25.1.0 raised that limit from 255 material types to 1023, but Silo kept
+  warning at 255, so a mod set that loads fine on 1.25.1.0 got a false warning. Silo reads the
+  version from the game's install folder, or failing that from the last `log.txt`, and the
+  warning names the version and limit it used. If it can't find a version, it uses the current
+  game's limit, 1023. Thanks to @Anettwax for the report. (#490)
+
 ## [1.0.8] - 2026-11-30
 
 ### Added
@@ -1484,7 +1495,8 @@ First public beta.
   game-install discovery. Automatic mods-folder detection covers Windows and macOS;
   on Linux (Proton) the mods folder is set manually for now.
 
-[Unreleased]: https://github.com/HLLMR-VENTURES/silo/compare/v1.0.8...HEAD
+[Unreleased]: https://github.com/HLLMR-VENTURES/silo/compare/v1.0.9...HEAD
+[1.0.9]: https://github.com/HLLMR-VENTURES/silo/compare/v1.0.8...v1.0.9
 [1.0.8]: https://github.com/HLLMR-VENTURES/silo/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/HLLMR-VENTURES/silo/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/HLLMR-VENTURES/silo/compare/v1.0.5...v1.0.6
