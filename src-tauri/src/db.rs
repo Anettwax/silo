@@ -1853,6 +1853,20 @@ pub fn set_override(conn: &Connection, row: &CategoryOverride) -> Result<(), Str
     Ok(())
 }
 
+/// Upsert or clear several category overrides in one transaction: every row is written, or none
+/// is (the Library's bulk "Category…" and its Undo). A row with an empty `category` clears that
+/// mod's override, as in `set_override`.
+pub fn set_overrides(conn: &mut Connection, rows: &[CategoryOverride]) -> Result<(), String> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for row in rows {
+        set_override(&tx, row)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// Load the entire scan cache into memory (one query) for lock-free lookups
 /// during the parallel scan.
 /// Drop every cached scan row, forcing the next scan to re-parse (and re-categorize)
@@ -3210,5 +3224,82 @@ mod tests {
         set_repo(&conn, "FS25_A", "owner", "repo").unwrap();
         assert!(has_repo(&conn, "FS25_A"));
         assert!(!has_repo(&conn, "FS25_B"));
+    }
+
+    fn ov(tech: &str, category: &str) -> CategoryOverride {
+        CategoryOverride {
+            tech_name: tech.into(),
+            category: category.into(),
+            subcategory: None,
+        }
+    }
+
+    fn overrides_sorted(conn: &Connection) -> Vec<(String, String)> {
+        let mut v: Vec<_> = load_overrides(conn)
+            .into_iter()
+            .map(|o| (o.tech_name, o.category))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A batch writes every row, and a row with no category clears that mod's override.
+    #[test]
+    fn set_overrides_writes_and_clears_in_one_batch() {
+        let path = temp_db("overrides_batch");
+        let mut conn = open(&path).unwrap();
+        set_override(&conn, &ov("FS25_C", "Maps")).unwrap();
+        set_overrides(
+            &mut conn,
+            &[
+                ov("FS25_A", "Tractors"),
+                ov("FS25_B", "Tractors"),
+                ov("FS25_C", ""),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            overrides_sorted(&conn),
+            vec![
+                ("FS25_A".to_string(), "Tractors".to_string()),
+                ("FS25_B".to_string(), "Tractors".to_string()),
+            ]
+        );
+        // Clearing a mod that has no override is not an error.
+        set_overrides(&mut conn, &[ov("FS25_Z", "")]).unwrap();
+        set_overrides(&mut conn, &[]).unwrap();
+        assert_eq!(overrides_sorted(&conn).len(), 2);
+    }
+
+    /// One failing row rolls back the whole batch: the rows before it are not kept.
+    #[test]
+    fn set_overrides_is_all_or_none() {
+        let path = temp_db("overrides_atomic");
+        let mut conn = open(&path).unwrap();
+        set_override(&conn, &ov("FS25_A", "Maps")).unwrap();
+        set_override(&conn, &ov("FS25_B", "Maps")).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_bad BEFORE INSERT ON category_override
+             WHEN NEW.tech_name = 'FS25_BAD'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        let err = set_overrides(
+            &mut conn,
+            &[
+                ov("FS25_A", "Tractors"),
+                ov("FS25_B", ""),
+                ov("FS25_BAD", "Tractors"),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert_eq!(
+            overrides_sorted(&conn),
+            vec![
+                ("FS25_A".to_string(), "Maps".to_string()),
+                ("FS25_B".to_string(), "Maps".to_string()),
+            ]
+        );
     }
 }

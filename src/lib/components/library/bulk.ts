@@ -96,3 +96,94 @@ export async function saveEach<R>(
   }
   return { written, failed, error };
 }
+
+// ── Bulk Category… ──
+//   const changes = categoryChanges(selectedMods, { category: "Tractors", subcategory: null }, overrideMap);
+//   await setOverrides(overrideRows(changes, "after"));   // Undo: overrideRows(changes, "before")
+//   toast(categoryToast(changes.length, target));         // Undo refuses when undoBlocked(...) > 0
+
+/** A mod's category override (no entry: Silo's own category). */
+export interface OverrideValue {
+  category: string;
+  subcategory: string | null;
+}
+
+/** One mod's override before and after a bulk category pick (undefined: no override). */
+export interface CategoryChange {
+  techName: string;
+  before: OverrideValue | undefined;
+  after: OverrideValue | undefined;
+}
+
+/**
+ * The mods a bulk category pick changes: for a category, the ones not already in it (by the
+ * category they show now, override or not); for Silo's category, the ones with an override.
+ * Each mod once.
+ * @param mods the selected mods, with the category they show now
+ * @param target the picked category, or undefined for "Use Silo's category"
+ * @param overrides the overrides now, by tech-name
+ */
+export function categoryChanges(
+  mods: readonly { techName: string; category: string }[],
+  target: OverrideValue | undefined,
+  overrides: Readonly<Record<string, OverrideValue>>,
+): CategoryChange[] {
+  const seen = new Set<string>();
+  const out: CategoryChange[] = [];
+  for (const m of mods) {
+    if (seen.has(m.techName)) continue;
+    seen.add(m.techName);
+    const before = overrides[m.techName];
+    if (target ? m.category === target.category : before === undefined) continue;
+    out.push({ techName: m.techName, before, after: target ? { ...target } : undefined });
+  }
+  return out;
+}
+
+/**
+ * The `set_overrides` rows that write each change's `after` (the pick) or `before` (its Undo).
+ * No override is a row with an empty category.
+ */
+export function overrideRows(
+  changes: readonly CategoryChange[],
+  side: "before" | "after",
+): { techName: string; category: string; subcategory: string | null }[] {
+  return changes.map((c) => {
+    const v = c[side];
+    return { techName: c.techName, category: v?.category ?? "", subcategory: v?.subcategory ?? null };
+  });
+}
+
+function sameOverride(a: OverrideValue | undefined, b: OverrideValue | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.category === b.category && (a.subcategory ?? null) === (b.subcategory ?? null);
+}
+
+/**
+ * The changes Undo can't put back: the mod's override isn't what the bulk pick wrote any more
+ * (it was changed since).
+ * @param overrides the overrides now, by tech-name
+ */
+export function undoBlocked(
+  changes: readonly CategoryChange[],
+  overrides: Readonly<Record<string, OverrideValue>>,
+): CategoryChange[] {
+  return changes.filter((c) => !sameOverride(overrides[c.techName], c.after));
+}
+
+/**
+ * The toast after a bulk category pick: "Moved 14 mods to Tractors." or
+ * "Put 3 mods back in Silo's category."
+ * @param count how many mods changed
+ * @param target the picked category, or undefined for Silo's own
+ */
+export function categoryToast(count: number, target: OverrideValue | undefined): string {
+  const n = modsCount(count);
+  return target ? `Moved ${n} to ${target.category}.` : `Put ${n} back in Silo's category.`;
+}
+
+/** Why Undo didn't run: some of the mods' categories were changed since. */
+export function categoryUndoRefused(blocked: number): string {
+  const n = blocked === 1 ? "1 of these mods has" : `${blocked} of these mods have`;
+  return `Couldn't undo: ${n} a different category now.`;
+}

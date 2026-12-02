@@ -2827,6 +2827,17 @@ async fn set_override(app: tauri::AppHandle, row: db::CategoryOverride) -> Resul
     off_main(move || db::set_override(&db::open(&db)?, &row)).await
 }
 
+/// Save several category overrides at once, all or none (the Library's bulk Category… and its
+/// Undo). A row with an empty category clears that mod's override.
+#[tauri::command]
+async fn set_overrides(
+    app: tauri::AppHandle,
+    rows: Vec<db::CategoryOverride>,
+) -> Result<(), String> {
+    let db = db_path(&app)?;
+    off_main(move || db::set_overrides(&mut db::open(&db)?, &rows)).await
+}
+
 // ── Organize / projection engine (writes to the game folder) ──
 
 /// The folders Silo is allowed to write to: the active layout the mods-root commands resolved
@@ -8381,6 +8392,7 @@ pub fn run() {
         verify_mod,
         get_overrides,
         set_override,
+        set_overrides,
         plan_organize,
         apply_organize,
         set_active,

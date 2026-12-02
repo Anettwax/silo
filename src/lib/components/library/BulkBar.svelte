@@ -1,14 +1,17 @@
 <script lang="ts">
   // Takes the toolbar's place while any mod is selected:
-  //   12 selected · [Turn on] [Park] [Favorite] [Hide] [Skip updates] [Mod sets…] · [Select all 140 shown] · Clear
+  //   12 selected · [Turn on] [Park] [Favorite] [Hide] [Skip updates] [Category…] [Mod sets…] · [Select all 140 shown] · Clear
   //   <BulkBar count={sel.size} shownCount={visible.length} onturnon={...} onpark={...}
   //     onfavorite={...} onhide={...} onmodsets={...} onselectall={...} onclear={() => sel.clear()} />
   // Turn on / Park are off (with the reason as the tooltip) while another library change runs.
   // Favorite / Hide flip to Remove favorite / Unhide when every selected mod already is one.
+  // Category… opens the same items as a mod's category menu (App builds them: `categoryItems`).
   // A toolbar: one Tab stop, ←/→ (and Home/End) move between its buttons, skipping turned-off
   // ones. `bind:ref` gives the bar's element (App hands focus on when the bar goes away).
   import { tick } from "svelte";
   import Button from "../../ui/Button.svelte";
+  import MenuButton from "../../ui/MenuButton.svelte";
+  import type { MenuItem } from "../../ui/overlayTypes";
   import { tooltip } from "../../ui/tooltip";
 
   interface Props {
@@ -33,6 +36,10 @@
     onhide: (on: boolean) => void;
     /** Switch update checks off (true) or back on (false) for the selection. */
     onskipupdates?: (on: boolean) => void;
+    /** The Category… menu's items (a category, or "Use Silo's category"); no button without them. */
+    categoryItems?: MenuItem[];
+    /** A Category… item was picked (its id). */
+    oncategory?: (id: string) => void;
     /** Add the selected mods to, or remove them from, saved sets (the "Mod sets…" dialog). */
     onmodsets: () => void;
     /** Remove the selected mods from the library (#429): App confirms first. */
@@ -57,6 +64,8 @@
     onhide,
     onskipupdates,
     allSkipUpdates = false,
+    categoryItems,
+    oncategory,
     onmodsets,
     onremove,
     onselectall,
@@ -131,6 +140,9 @@
     <Button size="sm" icon="update" onclick={() => onskipupdates(!allSkipUpdates)}>
       {allSkipUpdates ? "Check updates" : "Skip updates"}
     </Button>
+  {/if}
+  {#if categoryItems && oncategory}
+    <MenuButton size="sm" icon="folder" label="Category…" items={categoryItems} onselect={oncategory} />
   {/if}
   <Button size="sm" icon="modSets" onclick={onmodsets}>Mod sets…</Button>
   {#if onremove}

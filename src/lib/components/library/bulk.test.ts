@@ -5,7 +5,18 @@ import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import BulkBar from "./BulkBar.svelte";
-import { BULK_CONFIRM_OVER, bulkChanges, bulkConfirm, confirmBulkChange, saveEach } from "./bulk";
+import {
+  BULK_CONFIRM_OVER,
+  bulkChanges,
+  bulkConfirm,
+  categoryChanges,
+  categoryToast,
+  categoryUndoRefused,
+  confirmBulkChange,
+  overrideRows,
+  saveEach,
+  undoBlocked,
+} from "./bulk";
 import type { ConfirmOptions } from "../../ui/dialogs.svelte";
 
 describe("bulkChanges", () => {
@@ -133,6 +144,113 @@ describe("BulkBar", () => {
     expect(screen.getByRole("button", { name: "Turn on" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Park" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Select all 140 shown" })).toBeDisabled();
+  });
+});
+
+describe("BulkBar Category…", () => {
+  it("lists the items it's given and hands back the picked one", async () => {
+    const oncategory = vi.fn();
+    const categoryItems = [
+      { id: "Maps", label: "Maps", icon: "check" as const },
+      { id: "Tractors", label: "Tractors" },
+      { id: "silo:reset-category", label: "Use Silo's category", icon: "undo" as const, separatorBefore: true },
+    ];
+    render(BulkBar, {
+      count: 2,
+      shownCount: 10,
+      onturnon: vi.fn(),
+      onpark: vi.fn(),
+      onfavorite: vi.fn(),
+      onhide: vi.fn(),
+      onmodsets: vi.fn(),
+      onselectall: vi.fn(),
+      onclear: vi.fn(),
+      categoryItems,
+      oncategory,
+    });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Category…" }));
+    expect(screen.getAllByRole("menuitem").map((el) => el.textContent?.trim())).toEqual([
+      "Maps",
+      "Tractors",
+      "Use Silo's category",
+    ]);
+    await user.click(screen.getByRole("menuitem", { name: "Tractors" }));
+    expect(oncategory).toHaveBeenCalledWith("Tractors");
+  });
+
+  it("has no Category… button without items", () => {
+    render(BulkBar, {
+      count: 2,
+      shownCount: 10,
+      onturnon: vi.fn(),
+      onpark: vi.fn(),
+      onfavorite: vi.fn(),
+      onhide: vi.fn(),
+      onmodsets: vi.fn(),
+      onselectall: vi.fn(),
+      onclear: vi.fn(),
+    });
+    expect(screen.queryByRole("button", { name: "Category…" })).toBeNull();
+  });
+});
+
+describe("bulk category (categoryChanges / overrideRows / undoBlocked)", () => {
+  const tractors = { category: "Tractors", subcategory: null };
+  const mods = [
+    { techName: "A", category: "Tractors" }, // Silo already files it there: skipped
+    { techName: "B", category: "Maps" }, // overridden to Maps
+    { techName: "C", category: "Implements" }, // no override
+    { techName: "B", category: "Maps" }, // the same mod twice: once
+  ];
+  const overrides = { B: { category: "Maps", subcategory: null } };
+
+  it("leaves out the mods already in the category, and each mod comes once", () => {
+    const ch = categoryChanges(mods, tractors, overrides);
+    expect(ch).toEqual([
+      { techName: "B", before: { category: "Maps", subcategory: null }, after: tractors },
+      { techName: "C", before: undefined, after: tractors },
+    ]);
+  });
+
+  it("Silo's category clears only the mods that have an override", () => {
+    const ch = categoryChanges(mods, undefined, overrides);
+    expect(ch).toEqual([{ techName: "B", before: { category: "Maps", subcategory: null }, after: undefined }]);
+    expect(overrideRows(ch, "after")).toEqual([{ techName: "B", category: "", subcategory: null }]);
+  });
+
+  it("writes the pick, and Undo writes back each mod's override or its absence", () => {
+    const ch = categoryChanges(mods, tractors, overrides);
+    expect(overrideRows(ch, "after")).toEqual([
+      { techName: "B", category: "Tractors", subcategory: null },
+      { techName: "C", category: "Tractors", subcategory: null },
+    ]);
+    expect(overrideRows(ch, "before")).toEqual([
+      { techName: "B", category: "Maps", subcategory: null },
+      { techName: "C", category: "", subcategory: null },
+    ]);
+  });
+
+  it("Undo is blocked for a mod whose override changed since", () => {
+    const ch = categoryChanges(mods, tractors, overrides);
+    expect(undoBlocked(ch, { B: tractors, C: tractors })).toEqual([]);
+    expect(undoBlocked(ch, { B: tractors, C: { category: "Maps", subcategory: null } }).map((c) => c.techName)).toEqual([
+      "C",
+    ]);
+    // Put back to Silo's category since: also a change.
+    expect(undoBlocked(ch, { B: tractors }).map((c) => c.techName)).toEqual(["C"]);
+    // After "Use Silo's category", a new override blocks Undo.
+    const reset = categoryChanges(mods, undefined, overrides);
+    expect(undoBlocked(reset, {})).toEqual([]);
+    expect(undoBlocked(reset, { B: tractors })).toHaveLength(1);
+  });
+
+  it("says what moved", () => {
+    expect(categoryToast(14, tractors)).toBe("Moved 14 mods to Tractors.");
+    expect(categoryToast(1, tractors)).toBe("Moved 1 mod to Tractors.");
+    expect(categoryToast(3, undefined)).toBe("Put 3 mods back in Silo's category.");
+    expect(categoryUndoRefused(1)).toBe("Couldn't undo: 1 of these mods has a different category now.");
+    expect(categoryUndoRefused(2)).toBe("Couldn't undo: 2 of these mods have a different category now.");
   });
 });
 

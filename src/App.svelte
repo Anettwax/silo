@@ -29,6 +29,7 @@
     setCuration,
     getOverrides,
     setOverride,
+    setOverrides,
     planOrganize,
     applyOrganize,
     setActive,
@@ -218,7 +219,16 @@
     type FilterContext,
     type LibraryFilters,
   } from "./lib/components/library/filters";
-  import { saveEach } from "./lib/components/library/bulk";
+  import {
+    saveEach,
+    categoryChanges,
+    categoryToast,
+    categoryUndoRefused,
+    overrideRows,
+    undoBlocked,
+    type CategoryChange,
+    type OverrideValue,
+  } from "./lib/components/library/bulk";
   import { onOtherDrive, runBulkSwitch } from "./lib/components/library/bulkSwitch";
   import { focusInside, returnFocusWhenHidden } from "./lib/components/library/focusReturn.svelte";
   import { fixedOnText, isUnparkable, parkPlan, readyAfterFiling, stillOn } from "./lib/parkable";
@@ -2031,11 +2041,13 @@
     if (!editingOpen) untrack(() => (editing = null));
   });
   const CATEGORY_RESET = "silo:reset-category"; // not a category name
-  /** The category menu's items: every category (the current one checked), then Reset to auto. */
-  function categoryMenuItems(techName: string): MenuItem[] {
-    const now = effectiveMods.find((m) => m.techName === techName)?.category;
+  /** The category menu's items: every category (checked when every mod is already in it), then
+   *  Reset to auto. Shared by a mod's menu and the BulkBar's Category….
+   *  @param now the category each mod shows now */
+  function categoryMenuItems(now: readonly (string | undefined)[]): MenuItem[] {
+    const all = (c: string) => now.length > 0 && now.every((x) => x === c);
     return [
-      ...CATEGORIES.map((c) => ({ id: c, label: c, icon: c === now ? ("check" as const) : undefined })),
+      ...CATEGORIES.map((c) => ({ id: c, label: c, icon: all(c) ? ("check" as const) : undefined })),
       { id: CATEGORY_RESET, label: "Use Silo's category", icon: "undo" as const, separatorBefore: true },
     ];
   }
@@ -2085,6 +2097,73 @@
     } catch (e) {
       const back = overrideSaved.failed(techName, token);
       if (back) overrideMap = withEntry(overrideMap, techName, back.value);
+      throw e;
+    }
+  }
+
+  /**
+   * Bulk Category… (BulkBar): file every selected mod under `target` (undefined: Silo's own
+   * category) in one all-or-none save, then offer Undo. Mods already there are left out. Files
+   * don't move now; organized mods are re-filed on the next Organize.
+   */
+  async function setCategoryFor(list: ModEntry[], target: OverrideValue | undefined) {
+    const changes = categoryChanges(list, target, overrideMap);
+    if (changes.length === 0) return;
+    try {
+      await saveOverrides(changes, "after");
+    } catch (e) {
+      reportError(e, target ? "Saving the category" : "Resetting the category");
+      return;
+    }
+    selection.clear();
+    toast({
+      message: categoryToast(changes.length, target),
+      tone: "neutral",
+      action: {
+        label: "Undo",
+        run: async () => {
+          // Only when every mod still has what the pick wrote: a later pick isn't overwritten.
+          const blocked = undoBlocked(changes, overrideMap);
+          if (blocked.length) {
+            toast({ message: categoryUndoRefused(blocked.length), tone: "warn" });
+            return;
+          }
+          try {
+            await saveOverrides(changes, "before");
+          } catch (e) {
+            reportError(e, "Undoing the category change");
+          }
+        },
+      },
+    });
+  }
+
+  /**
+   * Show several mods' category changes at once and save them in one transaction (each change's
+   * `after`, or its `before` for Undo). A failed save puts each mod back as `saveOverride` does.
+   * @throws the save's error, after putting the categories back
+   */
+  async function saveOverrides(changes: readonly CategoryChange[], side: "before" | "after"): Promise<void> {
+    const tokens = changes.map((c) => overrideSaved.begin(c.techName));
+    const next = { ...overrideMap };
+    for (const c of changes) {
+      const v = c[side];
+      if (v === undefined) delete next[c.techName];
+      else next[c.techName] = v;
+    }
+    overrideMap = next;
+    try {
+      await setOverrides(overrideRows(changes, side));
+      for (const c of changes) overrideSaved.saved(c.techName, c[side]);
+    } catch (e) {
+      const back = { ...overrideMap };
+      changes.forEach((c, i) => {
+        const was = overrideSaved.failed(c.techName, tokens[i]);
+        if (!was) return;
+        if (was.value === undefined) delete back[c.techName];
+        else back[c.techName] = was.value;
+      });
+      overrideMap = back;
       throw e;
     }
   }
@@ -4510,6 +4589,9 @@
               onfavorite={(on) => setCurationFor(selectedMods, "favorite", on)}
               onhide={(on) => setCurationFor(selectedMods, "hidden", on)}
               onskipupdates={(on) => setCurationFor(selectedMods, "skipUpdates", on)}
+              categoryItems={categoryMenuItems(selectedMods.map((m) => m.category))}
+              oncategory={(id) =>
+                setCategoryFor(selectedMods, id === CATEGORY_RESET ? undefined : { category: id, subcategory: null })}
               onmodsets={() => openMembership(selectedMods, true)}
               onremove={() => removeMods(selectedMods)}
               onselectall={() => selection.selectAll(visibleKeys)}
@@ -5052,7 +5134,7 @@
       anchor={ed.anchor}
       point={ed.anchor ? null : { x: ed.x, y: ed.y }}
       placement="bottom-end"
-      items={categoryMenuItems(ed.techName)}
+      items={categoryMenuItems([effectiveMods.find((m) => m.techName === ed.techName)?.category])}
       label="Category for {modTitle(ed.techName)}"
       onselect={(id) =>
         id === CATEGORY_RESET ? resetCategory(ed.techName) : setCategory(ed.techName, id)}

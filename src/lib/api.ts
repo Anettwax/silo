@@ -431,6 +431,35 @@ export function setOverride(row: CategoryOverride): Promise<void> {
   return serial(`override:${row.techName}`, () => invoke<void>("set_override", { row: snapshot }));
 }
 
+/**
+ * Save several category overrides in one transaction: all rows or none (bulk Category… and its
+ * Undo). A row with an empty category clears that mod's override. The batch takes its place in
+ * each mod's `override:` queue: it starts once every earlier write to those mods has settled, and
+ * a later single pick waits for it.
+ * @param rows one row per mod (a repeated mod keeps its last row)
+ */
+export function setOverrides(rows: CategoryOverride[]): Promise<void> {
+  const byMod = new Map(rows.map((r) => [r.techName, { ...r }]));
+  const snapshot = [...byMod.values()];
+  if (snapshot.length === 0) return Promise.resolve();
+  let settle!: () => void;
+  const done = new Promise<void>((resolve) => (settle = resolve));
+  // One queue slot per mod: it opens (ready) when that mod's earlier writes have settled, and
+  // holds the mod's queue until the batch has settled.
+  const ready = snapshot.map(
+    (r) =>
+      new Promise<void>((open) => {
+        void serial(`override:${r.techName}`, () => {
+          open();
+          return done;
+        });
+      }),
+  );
+  const batch = Promise.all(ready).then(() => invoke<void>("set_overrides", { rows: snapshot }));
+  batch.then(settle, settle);
+  return batch;
+}
+
 // ── Organize / projection ──
 export function planOrganize(mods: ModInput[]): Promise<PlannedMove[]> {
   return invoke<PlannedMove[]>("plan_organize", { root: null, mods });
