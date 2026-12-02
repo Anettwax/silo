@@ -1,10 +1,10 @@
-//! Fill-type budget (#341). FS25 supports at most 255 fill types: `FillTypeManager.addFillType`
-//! refuses any past `2^SEND_NUM_BITS - 1` (`FillTypeManager.lua:316`) and logs
-//! "FillTypeManager.addFillType too many fill types. Only 255 fill types are supported. Ignoring
-//! 'X'." The game keeps loading, so the mod whose fill types were dropped breaks quietly. In the
-//! measured runs the DLCs registered before the mods, so it was the mods that lost (FS25 1.25,
-//! 2026-10-31: the base game and Riverbend Springs 182, every DLC 230, and FS25_SoilFertilizer
-//! lost 10 of its fill types).
+//! Fill-type budget (#341). FS25 supports at most 1023 fill types since patch 1.25.1.0 ("Increased
+//! fill type limit from 255 to 1023"), 255 before: `FillTypeManager.addFillType` refuses any past
+//! `2^SEND_NUM_BITS - 1` (`FillTypeManager.lua:316`) and logs "too many fill types" with the
+//! name it ignores. The game keeps loading, so the mod whose fill types were dropped breaks
+//! quietly. In the runs measured under the old 255 limit the DLCs registered before the mods, so
+//! it was the mods that lost (FS25 1.25.0, 2026-10-31: the base game and Riverbend Springs 182,
+//! every DLC 230, and FS25_SoilFertilizer lost 10 of its fill types).
 //!
 //! What we can count:
 //! * the base list `data/maps/maps_fillTypes.xml`, plus the `UNKNOWN` type the game adds first:
@@ -32,7 +32,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 /// The most fill types the game supports.
-pub const CAP: usize = 255;
+pub const CAP: usize = 1023;
 
 /// Slots left at or below which we add a note.
 const NEARLY_FULL: usize = 5;
@@ -598,10 +598,11 @@ mod tests {
         );
     }
 
-    /// The in-game overflow run (FS25 1.25): 182 base and map, 48 DLC, then 13 and 22 from two
-    /// mods. 265 asked for, 10 skipped.
+    /// The in-game overflow run, measured under the old 255 limit (FS25 1.25.0): 182 base and
+    /// map, 48 DLC, then 13 and 22 from two mods, 265 asked for and 10 skipped. Under the 1023
+    /// limit of 1.25.1.0 it fits with room to spare, so there's nothing to say.
     #[test]
-    fn the_measured_overflow_is_a_warning() {
+    fn the_measured_1_25_0_setup_now_fits() {
         let g = game(178, 4, 48);
         let b = evaluate(
             &g,
@@ -612,23 +613,45 @@ mod tests {
             ],
         );
         assert_eq!((b.base, b.dlc, b.total), (182, 48, 265));
-        // Without the estimates (crops, DLCs) it's 213, under the cap.
         assert_eq!(b.exact_total, 213);
+        assert_eq!(severity(&b), None);
+    }
+
+    /// The same shape run past the cap: when the estimates (crops, DLCs) push it over but the
+    /// exact count fits, it's a warning, explained in plain words.
+    #[test]
+    fn an_estimated_overflow_is_a_warning() {
+        let g = game(178, 4, 48);
+        let big = CAP - 230 - 13 + 10;
+        let b = evaluate(
+            &g,
+            None,
+            &[
+                m("AdditionalFilltypes", many("A", 13)),
+                m("SoilFertilizer", many("S", big)),
+            ],
+        );
+        assert_eq!((b.base, b.dlc, b.total), (182, 48, CAP + 10));
+        // Without the estimates (crops, DLCs) it's under the cap.
+        assert_eq!(b.exact_total, 178 + 13 + big);
+        assert!(b.exact_total <= CAP);
         assert_eq!(severity(&b), Some("warning"));
         let text = explain(&b);
         assert!(
-            text.contains(
-                "uses 182, your installed DLCs 48, and your active mods 35 more: 265 in all"
-            ),
+            text.contains(&format!(
+                "uses 182, your installed DLCs 48, and your active mods {} more: {} in all",
+                13 + big,
+                CAP + 10
+            )),
             "{text}"
         );
-        assert!(text.contains("past 255, about 10"), "{text}");
+        assert!(text.contains(&format!("past {CAP}, about 10")), "{text}");
         assert!(
             text.contains("it was mods' materials that went missing"),
             "{text}"
         );
         assert!(
-            text.contains("SoilFertilizer (22), AdditionalFilltypes (13)"),
+            text.contains(&format!("SoilFertilizer ({big}), AdditionalFilltypes (13)")),
             "{text}"
         );
         assert!(
@@ -636,7 +659,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Turn off mods until you're at 255 or fewer"),
+            text.contains(&format!("Turn off mods until you're at {CAP} or fewer")),
             "{text}"
         );
     }
@@ -645,7 +668,7 @@ mod tests {
     fn exact_overflow_is_critical_and_room_says_nothing() {
         let g = game(178, 0, 0);
         assert_eq!(
-            severity(&evaluate(&g, None, &[m("Huge", many("H", 80))])),
+            severity(&evaluate(&g, None, &[m("Huge", many("H", CAP - 178 + 3))])),
             Some("critical")
         );
         assert_eq!(
@@ -658,9 +681,9 @@ mod tests {
     fn script_lists_are_an_estimate() {
         let g = game(178, 0, 0);
         let mut f = m("Livestock", vec![]);
-        f.estimate = many("L", 80);
+        f.estimate = many("L", CAP - 178 + 3);
         let b = evaluate(&g, None, &[f]);
-        assert_eq!((b.exact_total, b.total), (178, 258));
+        assert_eq!((b.exact_total, b.total), (178, CAP + 3));
         assert_eq!(severity(&b), Some("warning"));
         assert!(
             explain(&b).contains("some mods' lists may not load"),
@@ -674,10 +697,11 @@ mod tests {
     #[test]
     fn map_specific_lists_count_only_on_their_map() {
         let g = game(178, 0, 0);
+        let hof_only = CAP - 178 - 10 + 3;
         let mut livestock = m("Livestock", vec![]);
         livestock.estimate = many("RL", 10);
         livestock.scoped = vec![
-            ("FS25_HofBergmann".into(), many("HOF", 70)),
+            ("FS25_HofBergmann".into(), many("HOF", hof_only)),
             ("FS25_The_Mechet".into(), many("MECHET", 2)),
         ];
         let mods = [livestock];
@@ -691,14 +715,20 @@ mod tests {
             keys: crate::heighttypes::map_keys(tech, label),
             types: vec![],
         };
-        // Matched by tech name: 178 + 10 + 70 = 258, an estimate, so a warning.
+        // Matched by tech name: 178 + 10 + the map's list runs 3 past the cap, an estimate, so a
+        // warning.
         let hof = worst(&g, &[map("Hof Bergmann", "FS25_HofBergmann")], &mods);
         assert_eq!(hof.map.as_deref(), Some("Hof Bergmann"));
-        assert_eq!((hof.exact_total, hof.total), (178, 258));
+        assert_eq!((hof.exact_total, hof.total), (178, CAP + 3));
         assert_eq!(severity(&hof), Some("warning"));
         assert_eq!(
             hof.mods,
-            [("Livestock".into(), "FS25_Livestock".into(), 80, false)]
+            [(
+                "Livestock".into(),
+                "FS25_Livestock".into(),
+                10 + hof_only,
+                false
+            )]
         );
         // Matched by title when the tech name differs; only that map's own list counts.
         let mechet = worst(&g, &[map("The Mechet", "FS25_Mechet_v2")], &mods);
@@ -711,12 +741,12 @@ mod tests {
     #[test]
     fn nearly_full_is_a_note() {
         let g = game(178, 4, 48);
-        let b = evaluate(&g, None, &[m("Fills", many("F", 21))]);
-        assert_eq!(b.total, 251);
+        let b = evaluate(&g, None, &[m("Fills", many("F", CAP - 230 - 4))]);
+        assert_eq!(b.total, CAP - 4);
         assert_eq!(severity(&b), Some("info"));
         assert!(explain(&b).contains("Only 4 are left"), "{}", explain(&b));
         assert_eq!(
-            severity(&evaluate(&g, None, &[m("Fills", many("F", 19))])),
+            severity(&evaluate(&g, None, &[m("Fills", many("F", CAP - 230 - 6))])),
             None
         );
     }
@@ -780,7 +810,7 @@ mod tests {
         }
     }
 
-    /// The in-game counts (FS25 1.25): 178 base, 182 on Riverbend Springs, 230 with every DLC.
+    /// The in-game counts (FS25 1.25.0): 178 base, 182 on Riverbend Springs, 230 with every DLC.
     #[test]
     fn the_measured_tables_add_up() {
         assert_eq!(BASE_MAP_EXTRA.len(), 4);
@@ -824,7 +854,11 @@ mod tests {
 
     #[test]
     fn explanations_are_plain_words() {
-        let b = evaluate(&game(178, 4, 48), None, &[m("Fills", many("F", 40))]);
+        let b = evaluate(
+            &game(178, 4, 48),
+            None,
+            &[m("Fills", many("F", CAP - 230 + 10))],
+        );
         let text = explain(&b);
         for jargon in ["fill type", "fillType", "FillType", "—"] {
             assert!(!text.contains(jargon), "{jargon} in {text}");

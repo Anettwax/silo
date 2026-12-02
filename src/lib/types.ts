@@ -458,7 +458,7 @@ export interface LogReport {
   groundPileCap: number | null;
   /** What turned itself off for lack of ground-pile slots, as the game names it. */
   groundPileDisabled: string[];
-  /** The game hit its fill-type limit: the limit it reported (e.g. 255), else null (#341). */
+  /** The game hit its fill-type limit: the limit it reported (e.g. 1023), else null (#341). */
   fillTypeCap: number | null;
   /** The fill types it skipped because of that limit. */
   droppedFillTypes: string[];

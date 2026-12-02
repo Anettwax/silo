@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The **Material types** check now counts against the game's limit of 1023 material types, raised
+  from 255 in FS25 patch 1.25.1.0. A mod set that fits the new limit no longer gets the false
+  "Possibly more material types than the game supports" warning. (#490)
+
 ## [1.0.8] - 2026-11-30
 
 ### Added

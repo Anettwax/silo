@@ -8,7 +8,7 @@
 //!   scripts by full path into that mod's own environment, so names don't collide)
 //! * more than one active map (info only: FS25 loads just the savegame's map)
 //! * more ground-pile (height) types than the map has slots for (#339, see `heighttypes`)
-//! * more fill types than the game's 255 (#341, see `filltypes`)
+//! * more fill types than the game's 1023 (#341, see `filltypes`)
 //!
 //! Signal refinement: a clash among mods by the **same author** is usually
 //! intentional (shared packs/utilities), so it's down-ranked (critical→warning,
@@ -849,7 +849,8 @@ mod tests {
             r#"<modDesc descVersion="92"><maps><map id="M"/></maps><fillTypes filename="xml/fills.xml"/></modDesc>"#,
         )
         .unwrap();
-        let map_fills: String = (0..80)
+        // Enough of the map's own to run 3 past the cap with the base list and the mod's 16.
+        let map_fills: String = (0..filltypes::CAP - 178 - 16 + 3)
             .map(|n| format!(r#"<fillType name="M{n}"/>"#))
             .collect();
         std::fs::write(
@@ -902,7 +903,7 @@ mod tests {
             }),
         );
         let _ = std::fs::remove_dir_all(&base);
-        // On the mod map: 178 + 80 + 16 = 274 fill types.
+        // On the mod map: 178 + the map's + 16 = 3 past the cap.
         let fills = found
             .iter()
             .find(|c| c.kind == "fillTypeCap")
@@ -1010,7 +1011,7 @@ mod tests {
             r#"<modDesc descVersion="92"><fillTypes filename="xml/fills.xml"/><densityMapHeightTypes filename="xml/piles.xml"/></modDesc>"#,
         )
         .unwrap();
-        let fills: String = (0..80)
+        let fills: String = (0..filltypes::CAP - 178 + 3)
             .map(|n| format!(r#"<fillType name="F{n}"/>"#))
             .collect();
         std::fs::write(
@@ -1049,7 +1050,7 @@ mod tests {
             }),
         );
         let _ = std::fs::remove_dir_all(&base);
-        // 178 + 80 = 258 fill types: a Problem on its own.
+        // 178 + the pack's = 3 past the cap: a Problem on its own.
         let fills = found
             .iter()
             .find(|c| c.kind == "fillTypeCap")
@@ -1076,7 +1077,7 @@ mod tests {
             r#"<modDesc descVersion="92"></modDesc>"#,
         )
         .unwrap();
-        let fills: String = (0..80)
+        let fills: String = (0..filltypes::CAP - 178 + 3)
             .map(|n| format!(r#"<fillType name="RL{n}"/>"#))
             .collect();
         std::fs::write(
@@ -1164,7 +1165,7 @@ mod tests {
             "{}",
             c.explanation
         );
-        // 178 + 80 = 258 on Hof Bergmann, from a script-loaded list: a Review.
+        // 178 + the list = 3 past the cap on Hof Bergmann, from a script-loaded list: a Review.
         let c = its_map.expect("budget on Hof Bergmann");
         assert_eq!(c.severity, "warning");
         assert!(c.explanation.contains("Hof Bergmann"), "{}", c.explanation);

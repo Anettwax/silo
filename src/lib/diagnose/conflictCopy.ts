@@ -70,7 +70,7 @@ export function groundPileCapNote(cap: number, disabled: string[]): { title: str
 
 /**
  * The Last run note when the game hit its fill-type limit and skipped some (#341).
- * @param cap the limit the game reported, e.g. 255
+ * @param cap the limit the game reported, e.g. 1023
  * @param dropped the fill types it skipped
  * @return the note's bold title and its body
  */
