@@ -105,7 +105,7 @@ pub const AUTO_SNAPSHOTS_KEPT: i64 = 5;
 ///
 /// Keep migrations additive where possible so an older Silo can still read the file; when one
 /// can't be, the version gate in `open` is what protects the user.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 fn newer_schema(found: i64) -> String {
     format!(
@@ -167,6 +167,7 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
             3 => migrate_3_to_4(&tx)?,
             4 => migrate_4_to_5(&tx)?,
             5 => migrate_5_to_6(&tx)?,
+            6 => migrate_6_to_7(&tx)?,
             other => return Err(format!("no migration from database version {other}")),
         }
         tx.pragma_update(None, "user_version", v + 1)
@@ -337,6 +338,24 @@ fn migrate_5_to_6(tx: &Connection) -> Result<(), String> {
              size      INTEGER NOT NULL,
              mtime_ms  INTEGER NOT NULL,
              PRIMARY KEY (root, file_name)
+         );",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Version 7: `server_set` marks a mod set as made from a dedicated server's mods page: the
+/// page's address (`url`), when it was last read (`fetched_at`, unix ms), whether the user opted
+/// in to downloading the server's ModHub mods (`include_modhub`), and the parsed list as JSON
+/// (`snapshot`, what a refresh is compared against). The set's mods stay in `loadout_mod`.
+/// Additive.
+fn migrate_6_to_7(tx: &Connection) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS server_set (
+             loadout_id     INTEGER PRIMARY KEY,
+             url            TEXT NOT NULL,
+             fetched_at     INTEGER NOT NULL,
+             include_modhub INTEGER NOT NULL DEFAULT 0,
+             snapshot       TEXT NOT NULL
          );",
     )
     .map_err(|e| e.to_string())
@@ -1442,6 +1461,8 @@ fn write_loadout(
 fn remove_loadout(tx: &Connection, id: i64) -> Result<(), String> {
     tx.execute("DELETE FROM loadout_mod WHERE loadout_id = ?1", [id])
         .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM server_set WHERE loadout_id = ?1", [id])
+        .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM loadout WHERE id = ?1", [id])
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -1452,6 +1473,161 @@ pub fn delete_loadout(conn: &mut Connection, id: i64) -> Result<(), String> {
     remove_loadout(&tx, id)?;
     tx.commit().map_err(|e| e.to_string())
 }
+
+// ── server sets (a mod set made from a dedicated server's mods page) ──
+
+/// What the UI needs to badge a server set's row: no snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSetInfo {
+    pub loadout_id: i64,
+    pub url: String,
+    /// When the server's page was last read (unix ms).
+    pub fetched_at: i64,
+    /// The user opted in to downloading the server's ModHub mods for this set.
+    pub include_modhub: bool,
+}
+
+/// A server set with the parsed list the page had when it was last read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSet {
+    pub info: ServerSetInfo,
+    pub snapshot: Vec<crate::dedi::ServerMod>,
+}
+
+/// Write (or replace) a loadout's server-set row. Takes any connection, so a caller can write it
+/// inside the transaction that saves the loadout. The loadout's mods are not touched.
+pub fn put_server_set(
+    conn: &Connection,
+    loadout_id: i64,
+    url: &str,
+    fetched_at: i64,
+    include_modhub: bool,
+    snapshot: &[crate::dedi::ServerMod],
+) -> Result<(), String> {
+    let json = serde_json::to_string(snapshot).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO server_set(loadout_id, url, fetched_at, include_modhub, snapshot)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(loadout_id) DO UPDATE SET url = ?2, fetched_at = ?3,
+             include_modhub = ?4, snapshot = ?5",
+        rusqlite::params![loadout_id, url, fetched_at, include_modhub as i64, json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Create a user mod set holding `mods` and its server-set row, in one transaction: both are
+/// written or neither. Returns the new loadout's id.
+pub fn create_server_set(
+    conn: &mut Connection,
+    name: &str,
+    mods: &[String],
+    url: &str,
+    fetched_at: i64,
+    include_modhub: bool,
+    snapshot: &[crate::dedi::ServerMod],
+) -> Result<i64, String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let id = write_loadout(&tx, None, name, mods, KIND_USER)?;
+    put_server_set(&tx, id, url, fetched_at, include_modhub, snapshot)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// A loadout's server set, or None when it isn't one. A row whose snapshot can't be read is an
+/// error, never "not a server set".
+pub fn get_server_set(conn: &Connection, loadout_id: i64) -> Result<Option<ServerSet>, String> {
+    let row: Option<(String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT url, fetched_at, include_modhub, snapshot FROM server_set
+             WHERE loadout_id = ?1",
+            [loadout_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((url, fetched_at, include_modhub, json)) = row else {
+        return Ok(None);
+    };
+    let snapshot = serde_json::from_str(&json).map_err(|e| {
+        format!("the saved server list for mod set {loadout_id} is unreadable: {e}")
+    })?;
+    Ok(Some(ServerSet {
+        info: ServerSetInfo {
+            loadout_id,
+            url,
+            fetched_at,
+            include_modhub: include_modhub != 0,
+        },
+        snapshot,
+    }))
+}
+
+/// Every server set, without its snapshot, ordered by loadout id.
+pub fn list_server_sets(conn: &Connection) -> Result<Vec<ServerSetInfo>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT loadout_id, url, fetched_at, include_modhub FROM server_set
+             ORDER BY loadout_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ServerSetInfo {
+                loadout_id: r.get(0)?,
+                url: r.get(1)?,
+                fetched_at: r.get(2)?,
+                include_modhub: r.get::<_, i64>(3)? != 0,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Store a new snapshot and read time for an existing server set. Refuses a loadout that isn't
+/// one. The set's mods are not touched.
+pub fn update_server_set_snapshot(
+    conn: &Connection,
+    loadout_id: i64,
+    fetched_at: i64,
+    snapshot: &[crate::dedi::ServerMod],
+) -> Result<(), String> {
+    let json = serde_json::to_string(snapshot).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(
+            "UPDATE server_set SET fetched_at = ?2, snapshot = ?3 WHERE loadout_id = ?1",
+            rusqlite::params![loadout_id, fetched_at, json],
+        )
+        .map_err(|e| e.to_string())?;
+    if n != 1 {
+        return Err(SERVER_SET_GONE.into());
+    }
+    Ok(())
+}
+
+/// Remember whether the user opted in to downloading this set's ModHub mods. Refuses a loadout
+/// that isn't a server set.
+pub fn set_server_set_include_modhub(
+    conn: &Connection,
+    loadout_id: i64,
+    include_modhub: bool,
+) -> Result<(), String> {
+    let n = conn
+        .execute(
+            "UPDATE server_set SET include_modhub = ?2 WHERE loadout_id = ?1",
+            rusqlite::params![loadout_id, include_modhub as i64],
+        )
+        .map_err(|e| e.to_string())?;
+    if n != 1 {
+        return Err(SERVER_SET_GONE.into());
+    }
+    Ok(())
+}
+
+/// Refusal when a server set was deleted since the UI read it.
+const SERVER_SET_GONE: &str = "That server set no longer exists, so nothing was saved to it.";
 
 /// Load the organize manifest for one mods folder (`root` = its `modsroot::canonical_key`).
 pub fn load_organized(conn: &Connection, root: &str) -> Vec<OrganizedRow> {
@@ -2365,6 +2541,111 @@ mod tests {
             "the links are kept"
         );
         assert_eq!(alias_check(&conn, "m/FS25_X.zip").unwrap(), None);
+    }
+
+    fn server_mod(tech: &str, version: &str) -> crate::dedi::ServerMod {
+        crate::dedi::ServerMod {
+            file_name: format!("{tech}.zip"),
+            tech_name: tech.into(),
+            name: tech.into(),
+            version: version.into(),
+            author: "A".into(),
+            size_label: "1.00 MB".into(),
+            modhub: false,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn migrating_to_v7_adds_server_sets_and_keeps_the_library() {
+        let path = temp_db("v6_to_v7");
+        let id = {
+            let mut conn = open(&path).unwrap();
+            set_source(&conn, "FS25_A", Some("https://example.com/a")).unwrap();
+            let id = save_loadout(&mut conn, None, "Mine", &["FS25_A".into()]).unwrap();
+            // Wind it back to a v6 file, as Silo before server sets left it.
+            conn.execute_batch("DROP TABLE server_set; PRAGMA user_version = 6;")
+                .unwrap();
+            id
+        };
+        let mut conn = open(&path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(load_sources(&conn).len(), 1, "the library is kept");
+        let sets = load_loadouts(&conn);
+        assert_eq!(sets.len(), 1, "the mod sets are kept");
+        assert_eq!(sets[0].mods, vec!["FS25_A".to_string()]);
+        assert!(list_server_sets(&conn).unwrap().is_empty());
+        assert_eq!(get_server_set(&conn, id).unwrap(), None);
+        // The new table works.
+        put_server_set(&conn, id, "http://h/mods.html", 5, false, &[]).unwrap();
+        assert_eq!(list_server_sets(&conn).unwrap().len(), 1);
+        delete_loadout(&mut conn, id).unwrap();
+    }
+
+    #[test]
+    fn a_server_set_round_trips_and_leaves_the_mods_alone() {
+        let path = temp_db("server_set_roundtrip");
+        let mut conn = open(&path).unwrap();
+        let snap = vec![server_mod("FS25_A", "1.0"), server_mod("FS25_B", "2.0")];
+        let id = create_server_set(
+            &mut conn,
+            "Server",
+            &["FS25_A".into()],
+            "http://h:1/mods.html?lang=en",
+            100,
+            false,
+            &snap,
+        )
+        .unwrap();
+        let got = get_server_set(&conn, id).unwrap().unwrap();
+        assert_eq!(got.snapshot, snap);
+        assert_eq!(got.info.url, "http://h:1/mods.html?lang=en");
+        assert_eq!((got.info.fetched_at, got.info.include_modhub), (100, false));
+        assert_eq!(get_server_set(&conn, id + 1).unwrap(), None);
+        assert_eq!(load_loadouts(&conn)[0].mods, vec!["FS25_A".to_string()]);
+
+        let snap2 = vec![server_mod("FS25_A", "1.1")];
+        update_server_set_snapshot(&conn, id, 200, &snap2).unwrap();
+        set_server_set_include_modhub(&conn, id, true).unwrap();
+        let got = get_server_set(&conn, id).unwrap().unwrap();
+        assert_eq!(got.snapshot, snap2);
+        assert_eq!((got.info.fetched_at, got.info.include_modhub), (200, true));
+        assert_eq!(
+            list_server_sets(&conn).unwrap(),
+            vec![ServerSetInfo {
+                loadout_id: id,
+                url: "http://h:1/mods.html?lang=en".into(),
+                fetched_at: 200,
+                include_modhub: true,
+            }]
+        );
+        assert_eq!(
+            load_loadouts(&conn)[0].mods,
+            vec!["FS25_A".to_string()],
+            "the set's mods are untouched"
+        );
+        // A plain set is not a server set, and can't be made to look like one by an update.
+        let plain = save_loadout(&mut conn, None, "Plain", &[]).unwrap();
+        assert!(update_server_set_snapshot(&conn, plain, 1, &[]).is_err());
+        assert!(set_server_set_include_modhub(&conn, plain, true).is_err());
+        assert_eq!(list_server_sets(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_mod_set_drops_its_server_set_row() {
+        let path = temp_db("server_set_delete");
+        let mut conn = open(&path).unwrap();
+        let id = create_server_set(&mut conn, "S", &[], "http://h/", 1, false, &[]).unwrap();
+        let other = create_server_set(&mut conn, "T", &[], "http://g/", 1, false, &[]).unwrap();
+        delete_loadout(&mut conn, id).unwrap();
+        assert_eq!(get_server_set(&conn, id).unwrap(), None);
+        let left = list_server_sets(&conn).unwrap();
+        assert_eq!(left.len(), 1, "the other set's row stays");
+        assert_eq!(left[0].loadout_id, other);
+        // Replacing the row at a loadout id writes once, not twice.
+        put_server_set(&conn, other, "http://g/2", 2, true, &[]).unwrap();
+        assert_eq!(list_server_sets(&conn).unwrap().len(), 1);
+        assert_eq!(list_server_sets(&conn).unwrap()[0].url, "http://g/2");
     }
 
     #[test]

@@ -23,7 +23,7 @@
 use crate::paths::safe_file_name;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 /// Most bytes of a mods page Silo reads (the real page is ~1.2 MB).
@@ -355,9 +355,299 @@ fn check_whole(done: u64, expected: u64) -> Result<(), String> {
     }
 }
 
+/// What changed between two reads of a server's mods page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDiff {
+    /// On the new page only.
+    pub added: Vec<ServerMod>,
+    /// On the old page only.
+    pub removed: Vec<ServerMod>,
+    /// On both, at another version or (same version) another size label.
+    pub changed: Vec<ServerChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerChange {
+    pub tech_name: String,
+    pub from: ServerMod,
+    pub to: ServerMod,
+}
+
+/// Compare two reads of a server's mods page, matching mods by `tech_name` without regard to
+/// case. A mod is "changed" when its version differs, or when the version is the same but the
+/// page's size label differs (the server's copy was re-uploaded). Each list is ordered by
+/// lowercased `tech_name`, so the same two pages always give the same diff. Mods that differ
+/// only in name, author, ModHub or active flag are not changes: they don't alter the files.
+pub fn diff(old: &[ServerMod], new: &[ServerMod]) -> ServerDiff {
+    let key = |m: &ServerMod| m.tech_name.to_lowercase();
+    let old_by: HashMap<String, &ServerMod> = old.iter().map(|m| (key(m), m)).collect();
+    let new_by: HashMap<String, &ServerMod> = new.iter().map(|m| (key(m), m)).collect();
+    let mut keys: Vec<&String> = old_by.keys().chain(new_by.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut out = ServerDiff {
+        added: Vec::new(),
+        removed: Vec::new(),
+        changed: Vec::new(),
+    };
+    for k in keys {
+        match (old_by.get(k), new_by.get(k)) {
+            (None, Some(n)) => out.added.push((*n).clone()),
+            (Some(o), None) => out.removed.push((*o).clone()),
+            (Some(o), Some(n)) if o.version != n.version || o.size_label != n.size_label => {
+                out.changed.push(ServerChange {
+                    tech_name: n.tech_name.clone(),
+                    from: (*o).clone(),
+                    to: (*n).clone(),
+                })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// How a server mod stands against the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalState {
+    /// A local copy at the server's version.
+    Present,
+    /// A local copy, but at another version (or with none declared).
+    Outdated,
+    /// No local copy.
+    Missing,
+}
+
+/// One server mod's standing against the library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModStatus {
+    pub tech_name: String,
+    pub status: LocalState,
+    pub modhub: bool,
+    /// Silo may download it: it isn't a ModHub mod, or the caller opted in to ModHub mods.
+    pub downloadable: bool,
+    /// The version of the local copy (the matching one when several), if it declares one.
+    pub local_version: Option<String>,
+}
+
+/// Compare each server mod with the installed library, one entry per server mod, in the
+/// server's order. Mods match by `tech_name` without regard to case. With several local copies
+/// of a mod, `Present` wins if any is at the server's version.
+// Its first caller is the server-set command (phase 4); until then only the tests use it.
+#[allow(dead_code)]
+pub(crate) fn local_status(
+    server_mods: &[ServerMod],
+    installed: &[crate::LocalMod],
+    include_modhub: bool,
+) -> Vec<ServerModStatus> {
+    let mut by_name: HashMap<String, Vec<&crate::LocalMod>> = HashMap::new();
+    for l in installed {
+        by_name
+            .entry(l.tech_name.to_lowercase())
+            .or_default()
+            .push(l);
+    }
+    server_mods
+        .iter()
+        .map(|m| {
+            let copies = by_name.get(&m.tech_name.to_lowercase());
+            let same = copies.and_then(|c| {
+                c.iter()
+                    .find(|l| l.version.as_deref() == Some(m.version.as_str()))
+            });
+            let (status, local_version) = match (same, copies.and_then(|c| c.first())) {
+                (Some(l), _) => (LocalState::Present, l.version.clone()),
+                (None, Some(l)) => (LocalState::Outdated, l.version.clone()),
+                (None, None) => (LocalState::Missing, None),
+            };
+            ServerModStatus {
+                tech_name: m.tech_name.clone(),
+                status,
+                modhub: m.modhub,
+                downloadable: !m.modhub || include_modhub,
+                local_version,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sm(tech: &str, version: &str, size: &str, modhub: bool) -> ServerMod {
+        ServerMod {
+            file_name: format!("{tech}.zip"),
+            tech_name: tech.into(),
+            name: tech.into(),
+            version: version.into(),
+            author: "A".into(),
+            size_label: size.into(),
+            modhub,
+            active: true,
+        }
+    }
+
+    fn local(tech: &str, version: Option<&str>) -> crate::LocalMod {
+        crate::LocalMod {
+            tech_name: tech.into(),
+            version: version.map(Into::into),
+            path: None,
+            size: None,
+            mtime_ms: None,
+        }
+    }
+
+    #[test]
+    fn diff_of_identical_pages_is_empty() {
+        let a = vec![
+            sm("FS25_A", "1.0", "1 MB", false),
+            sm("FS25_B", "2.0", "2 MB", true),
+        ];
+        let d = diff(&a, &a);
+        assert!(d.added.is_empty() && d.removed.is_empty() && d.changed.is_empty());
+    }
+
+    #[test]
+    fn diff_reports_added_removed_and_version_bumps_in_a_stable_order() {
+        let old = vec![
+            sm("FS25_Gone", "1.0", "1 MB", false),
+            sm("FS25_Bump", "1.0", "1 MB", false),
+            sm("FS25_Same", "1.0", "1 MB", false),
+        ];
+        let new = vec![
+            sm("FS25_Zeta", "1.0", "1 MB", false),
+            sm("FS25_Same", "1.0", "1 MB", false),
+            sm("FS25_Bump", "1.1", "1 MB", false),
+            sm("FS25_Alpha", "1.0", "1 MB", false),
+        ];
+        let d = diff(&old, &new);
+        let names = |v: &[ServerMod]| v.iter().map(|m| m.tech_name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&d.added), ["FS25_Alpha", "FS25_Zeta"]);
+        assert_eq!(names(&d.removed), ["FS25_Gone"]);
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(d.changed[0].tech_name, "FS25_Bump");
+        assert_eq!(d.changed[0].from.version, "1.0");
+        assert_eq!(d.changed[0].to.version, "1.1");
+    }
+
+    #[test]
+    fn diff_treats_a_new_size_at_the_same_version_as_a_change() {
+        let d = diff(
+            &[sm("FS25_A", "1.0", "1.00 MB", false)],
+            &[sm("FS25_A", "1.0", "1.20 MB", false)],
+        );
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(d.changed[0].from.size_label, "1.00 MB");
+        assert_eq!(d.changed[0].to.size_label, "1.20 MB");
+    }
+
+    #[test]
+    fn diff_ignores_flags_that_do_not_change_the_files() {
+        let mut b = sm("FS25_A", "1.0", "1 MB", false);
+        b.active = false;
+        b.author = "Other".into();
+        let d = diff(&[sm("FS25_A", "1.0", "1 MB", false)], &[b]);
+        assert!(d.changed.is_empty());
+    }
+
+    #[test]
+    fn diff_matches_tech_names_without_regard_to_case() {
+        let d = diff(
+            &[sm("FS25_Foo", "1.0", "1 MB", false)],
+            &[sm("fs25_foo", "1.0", "1 MB", false)],
+        );
+        assert!(d.added.is_empty() && d.removed.is_empty() && d.changed.is_empty());
+        let d = diff(
+            &[sm("FS25_Foo", "1.0", "1 MB", false)],
+            &[sm("FS25_FOO", "2.0", "1 MB", false)],
+        );
+        assert!(d.added.is_empty() && d.removed.is_empty());
+        assert_eq!(d.changed.len(), 1);
+    }
+
+    #[test]
+    fn status_is_present_outdated_or_missing() {
+        let server = vec![
+            sm("FS25_Have", "1.0", "1 MB", false),
+            sm("FS25_Old", "2.0", "1 MB", false),
+            sm("FS25_None", "1.0", "1 MB", false),
+        ];
+        let installed = vec![
+            local("FS25_Have", Some("1.0")),
+            local("FS25_Old", Some("1.5")),
+            local("FS25_Other", Some("1.0")),
+        ];
+        let s = local_status(&server, &installed, false);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].status, LocalState::Present);
+        assert_eq!(s[0].local_version.as_deref(), Some("1.0"));
+        assert_eq!(s[1].status, LocalState::Outdated);
+        assert_eq!(s[1].local_version.as_deref(), Some("1.5"));
+        assert_eq!(s[2].status, LocalState::Missing);
+        assert_eq!(s[2].local_version, None);
+        assert_eq!(s[1].tech_name, "FS25_Old");
+    }
+
+    #[test]
+    fn a_local_copy_with_no_version_is_outdated() {
+        let s = local_status(
+            &[sm("FS25_A", "1.0", "1 MB", false)],
+            &[local("FS25_A", None)],
+            false,
+        );
+        assert_eq!(s[0].status, LocalState::Outdated);
+        assert_eq!(s[0].local_version, None);
+    }
+
+    #[test]
+    fn status_matches_tech_names_without_regard_to_case() {
+        let s = local_status(
+            &[sm("FS25_Foo", "1.0", "1 MB", false)],
+            &[local("fs25_FOO", Some("1.0"))],
+            false,
+        );
+        assert_eq!(s[0].status, LocalState::Present);
+    }
+
+    #[test]
+    fn present_wins_when_several_local_copies_share_a_tech_name() {
+        let s = local_status(
+            &[sm("FS25_A", "2.0", "1 MB", false)],
+            &[local("FS25_A", Some("1.0")), local("FS25_A", Some("2.0"))],
+            false,
+        );
+        assert_eq!(s[0].status, LocalState::Present);
+        assert_eq!(s[0].local_version.as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn a_modhub_mod_is_downloadable_only_with_the_opt_in() {
+        let server = vec![
+            sm("FS25_Hub", "1.0", "1 MB", true),
+            sm("FS25_Own", "1.0", "1 MB", false),
+        ];
+        let off = local_status(&server, &[], false);
+        assert!(off[0].modhub && !off[0].downloadable);
+        assert!(!off[1].modhub && off[1].downloadable);
+        let on = local_status(&server, &[], true);
+        assert!(on[0].modhub && on[0].downloadable);
+        assert!(on[1].downloadable);
+    }
+
+    #[test]
+    fn status_serializes_lowercase_camel_case() {
+        let s = local_status(&[sm("FS25_A", "1.0", "1 MB", false)], &[], false);
+        let v = serde_json::to_value(&s[0]).unwrap();
+        assert_eq!(v["status"], "missing");
+        assert_eq!(v["techName"], "FS25_A");
+        assert_eq!(v["downloadable"], true);
+        assert!(v["localVersion"].is_null());
+    }
 
     const FIXTURE: &str = include_str!("../tests/fixtures/dedi_mods.html");
     const CANON: &str = "http://192.0.2.10:8370/mods.html?lang=en";

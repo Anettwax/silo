@@ -2388,18 +2388,18 @@ fn no_hardlink_support(e: &std::io::Error) -> bool {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LocalMod {
-    tech_name: String,
-    version: Option<String>,
+pub(crate) struct LocalMod {
+    pub(crate) tech_name: String,
+    pub(crate) version: Option<String>,
     /// The mod's file, for a catalog alias (#386). Absent: joined by techName only.
     #[serde(default)]
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     /// The file's size and modified time when the library scan read it, so the catalog-link
     /// backfill (#402) only takes the file the scan saw.
     #[serde(default)]
-    size: Option<u64>,
+    pub(crate) size: Option<u64>,
     #[serde(default)]
-    mtime_ms: Option<u64>,
+    pub(crate) mtime_ms: Option<u64>,
 }
 
 /// The mods in an update check's list as the catalog-link backfill takes them: those with a
