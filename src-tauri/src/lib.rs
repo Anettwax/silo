@@ -10,6 +10,7 @@ pub mod category;
 pub mod collection;
 pub mod conflicts;
 pub mod db;
+pub mod dedi;
 mod diagnostics;
 pub mod error;
 pub mod filltypes;
