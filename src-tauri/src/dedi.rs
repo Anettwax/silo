@@ -1,7 +1,10 @@
-//! Read a GIANTS Dedicated Server's mods page (`mods.html`) as a list of the server's mods.
+//! Read a GIANTS Dedicated Server's mods page (`mods.html`) as a list of the server's mods, and
+//! fetch from that server.
 //!
-//! Pure logic, no I/O: the fetch lives elsewhere and hands this module the page text. The page
-//! is HTML, not XML (`<img>` tags are never closed), so it goes through an html5ever parser
+//! Parsing is pure logic ([`parse_mods_page`]); [`fetch_page`] and [`download_to_part`] are the
+//! only I/O, under `net`'s server policy (see `net::server_url_allowed`): the server the user
+//! named, `/mods.html` and `/mods/<name>.zip` only, no redirects. A response body never leaves
+//! this module as text: the webview gets only parsed [`ServerMod`]s. The page is HTML, not XML (`<img>` tags are never closed), so it goes through an html5ever parser
 //! (`scraper`) and CSS selectors, never string scraping.
 //!
 //! Page shape (GIANTS DS 10.0.0.0, fetched with `?lang=en`): one `div.container-row.grid-row`
@@ -22,6 +25,9 @@ use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use url::Url;
+
+/// Most bytes of a mods page Silo reads (the real page is ~1.2 MB).
+const MAX_PAGE_BYTES: u64 = crate::net::STRING_LIMIT;
 
 /// One mod row on a server's mods page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,8 +115,9 @@ fn yes_no(cell: ElementRef, what: &str) -> Result<bool, String> {
     match text_of(cell).as_str() {
         "Yes" => Ok(true),
         "No" => Ok(false),
-        other => Err(format!(
-            "the server page's {what} column says {other:?}, not Yes or No (is the page in English?)"
+        // The cell's text is not echoed: only parsed rows of a fetched page reach the webview.
+        _ => Err(format!(
+            "the server page's {what} column is not Yes or No (is the page in English?)"
         )),
     }
 }
@@ -212,6 +219,140 @@ pub fn parse_mods_page(html: &str) -> Result<Vec<ServerMod>, String> {
         return Err("no mods found on the server's mods page".into());
     }
     Ok(mods)
+}
+
+/// The server a server set belongs to: the scheme, host and port the user entered. The one origin
+/// `net`'s server policy lets Silo talk to for that set. Built only from [`normalize_server_url`]'s
+/// output, so a stored or webview-supplied address is re-validated, never trusted as is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerOrigin {
+    /// `http(s)://host[:port]/`, with no other path.
+    root: Url,
+}
+
+impl ServerOrigin {
+    /// The origin of `raw` (anything [`normalize_server_url`] accepts).
+    pub fn parse(raw: &str) -> Result<ServerOrigin, String> {
+        let canonical = normalize_server_url(raw)?;
+        let mut root =
+            Url::parse(&canonical).map_err(|e| format!("not a valid server address: {e}"))?;
+        root.set_path("/");
+        root.set_query(None);
+        Ok(ServerOrigin { root })
+    }
+
+    /// The mods page's canonical URL: `http(s)://host:port/mods.html?lang=en`.
+    pub fn page_url(&self) -> Url {
+        let mut u = self.root.clone();
+        u.set_path("/mods.html");
+        u.set_query(Some("lang=en"));
+        u
+    }
+
+    /// The URL of a mod zip on the server, `mods/<file_name>`. `file_name` must be a plain
+    /// `<name>.zip`; whether the server policy fetches it is `net::server_url_allowed`'s call.
+    pub fn zip_url(&self, file_name: &str) -> Result<Url, String> {
+        safe_file_name(file_name)?;
+        if !file_name.ends_with(".zip") {
+            return Err(format!("{file_name:?} isn't a .zip file name"));
+        }
+        let url = self
+            .root
+            .join(&format!("mods/{file_name}"))
+            .map_err(|e| format!("not a valid file name {file_name:?}: {e}"))?;
+        crate::net::server_url_allowed(&self.root, &url)?;
+        Ok(url)
+    }
+
+    /// The server's scheme, host and port as one string (`http://host:port`, no slash).
+    pub fn display(&self) -> String {
+        self.root.as_str().trim_end_matches('/').to_string()
+    }
+}
+
+/// Fetch and parse a server's mods page. Reads at most 10 MB, follows no redirect, and hands
+/// back only the parsed rows: neither the page nor an error ever carries the response body.
+pub fn fetch_page(origin: &ServerOrigin) -> Result<Vec<ServerMod>, String> {
+    fetch_page_via(crate::net::server_page(), origin)
+}
+
+fn fetch_page_via(
+    agent: &crate::net::GuardedAgent,
+    origin: &ServerOrigin,
+) -> Result<Vec<ServerMod>, String> {
+    use crate::net::RespExt;
+    let resp = crate::net::get_server(agent, &origin.root, &origin.page_url())
+        .map_err(|e| e.to_string())?;
+    let declared = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX_PAGE_BYTES) {
+        return Err("The server's mods page is over 10 MB, so Silo stopped reading it.".into());
+    }
+    let html = resp
+        .into_string()
+        .map_err(|e| format!("couldn't read the server's mods page: {e}"))?;
+    parse_mods_page(&html)
+}
+
+/// Download the server's `file_name` (`mods/<file_name>`) into the claim's part file.
+///
+/// The server must send `Content-Length` (it always does; a zip without one is refused). The
+/// zip is capped at `update::MAX_BYTES`, must start with `PK` and open as a zip with a
+/// `modDesc.xml` at its root, and the bytes written must equal `Content-Length`. On any failure
+/// dropping the claim removes the part. `on_progress(done, total)` as in
+/// `siloapi::download_to_part`.
+pub fn download_to_part(
+    origin: &ServerOrigin,
+    file_name: &str,
+    claim: &crate::PartClaim,
+    on_progress: &dyn Fn(u64, Option<u64>),
+) -> Result<(), String> {
+    download_to_part_via(
+        crate::net::server_download(),
+        origin,
+        file_name,
+        claim,
+        on_progress,
+    )
+}
+
+fn download_to_part_via(
+    agent: &crate::net::GuardedAgent,
+    origin: &ServerOrigin,
+    file_name: &str,
+    claim: &crate::PartClaim,
+    on_progress: &dyn Fn(u64, Option<u64>),
+) -> Result<(), String> {
+    use crate::net::RespExt;
+    const CAP: u64 = crate::update::MAX_BYTES;
+    let url = origin.zip_url(file_name)?;
+    let resp = crate::net::get_server(agent, &origin.root, &url).map_err(|e| e.to_string())?;
+    let expected = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            "The server didn't say how big the file is, so Silo refused it.".to_string()
+        })?;
+    if expected > CAP {
+        return Err("This download is over 4 GB, so Silo refused it.".to_string());
+    }
+    let done = crate::siloapi::stream_zip_to_part(resp, claim, CAP, on_progress)?.done;
+    check_whole(done, expected)?;
+    crate::siloapi::check_mod_zip(claim.path())?;
+    on_progress(done, Some(expected));
+    Ok(())
+}
+
+/// The bytes written are the bytes the server said it would send.
+fn check_whole(done: u64, expected: u64) -> Result<(), String> {
+    if done == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "The download was cut off or the wrong size ({done} of {expected} bytes), so Silo refused it."
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -420,7 +561,9 @@ mod tests {
     fn localized_yes_no_is_an_error_not_a_guess() {
         let html = FIXTURE.replace(">Yes<", ">Ja<");
         let err = parse_mods_page(&html).unwrap_err();
-        assert!(err.contains("Ja"), "{err}");
+        assert!(err.contains("not Yes or No"), "{err}");
+        // Page text never reaches the webview, not even inside an error.
+        assert!(!err.contains("Ja"), "{err}");
     }
 
     #[test]
@@ -462,5 +605,323 @@ mod tests {
         assert!(mods.iter().all(|m| safe_file_name(&m.file_name).is_ok()));
         let files: HashSet<_> = mods.iter().map(|m| &m.file_name).collect();
         assert_eq!(files.len(), 324);
+    }
+
+    // ---- fetching from a server (a loopback test server; see net's server policy) ----
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// A loopback server answering one canned response per connection, in order (raw bytes, so a
+    /// zip can be one). Returns each request's head, once no request comes for 2 s.
+    fn serve(listener: TcpListener, answers: Vec<Vec<u8>>) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut got = Vec::new();
+            for answer in answers {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(_) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return got,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                got.push(String::from_utf8_lossy(&req).to_string());
+                let _ = stream.write_all(&answer);
+            }
+            got
+        })
+    }
+
+    /// `status`, extra headers (each ending `\r\n`) and `body`, with a matching Content-Length.
+    fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A server on a free loopback port, and the origin that names it.
+    fn start(answers: Vec<Vec<u8>>) -> (ServerOrigin, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = ServerOrigin::parse(&format!("127.0.0.1:{port}")).unwrap();
+        (origin, serve(listener, answers))
+    }
+
+    fn agent() -> crate::net::GuardedAgent {
+        crate::net::test_server_agent(None)
+    }
+
+    /// A zip with the given entries, each stored.
+    fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap().into_inner()
+    }
+
+    fn mod_zip() -> Vec<u8> {
+        zip_of(&[("modDesc.xml", "<modDesc descVersion=\"100\"/>")])
+    }
+
+    fn fresh(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("silo_dedi_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn claim_in(dir: &Path) -> crate::PartClaim {
+        let dest = dir.join("FS25_Foo.zip");
+        crate::claim_part_at(&dest, &dir.join("FS25_Foo.zip.part"), ".part", None).unwrap()
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn an_origin_builds_the_page_and_zip_urls() {
+        let o = ServerOrigin::parse("192.0.2.10:8370").unwrap();
+        assert_eq!(o.page_url().as_str(), CANON);
+        assert_eq!(o.display(), "http://192.0.2.10:8370");
+        assert_eq!(
+            o.zip_url("FS25_Foo.zip").unwrap().as_str(),
+            "http://192.0.2.10:8370/mods/FS25_Foo.zip"
+        );
+        // Any form `normalize_server_url` takes gives the same origin.
+        let again = ServerOrigin::parse("http://192.0.2.10:8370/mods.html?lang=de").unwrap();
+        assert_eq!(o, again);
+        let tls = ServerOrigin::parse("https://example.com:8443/").unwrap();
+        assert_eq!(tls.display(), "https://example.com:8443");
+        // Not a server address, or not a name the policy fetches.
+        assert!(ServerOrigin::parse("ftp://192.0.2.10:8370/").is_err());
+        assert!(ServerOrigin::parse("file:///etc/passwd").is_err());
+        for bad in [
+            "../x.zip",
+            "a/b.zip",
+            "a\\b.zip",
+            "x.txt",
+            "a b.zip",
+            "a%2Fb.zip",
+            "x.zip?y=1",
+            "x.zip#y",
+            ".zip",
+            "",
+        ] {
+            assert!(o.zip_url(bad).is_err(), "should refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_fetch_returns_parsed_mods_only() {
+        let (origin, server) = start(vec![reply("200 OK", "", FIXTURE.as_bytes())]);
+        let mods = fetch_page_via(&agent(), &origin).unwrap();
+        assert_eq!(mods, parse_mods_page(FIXTURE).unwrap());
+        assert!(mods.iter().any(|m| !m.modhub));
+        let got = server.join().unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(
+            got[0].starts_with("GET /mods.html?lang=en HTTP/1.1\r\n"),
+            "{}",
+            got[0]
+        );
+    }
+
+    #[test]
+    fn a_page_fetch_refuses_a_redirect_a_bad_status_a_wrong_page_and_a_big_one() {
+        let (origin, server) = start(vec![
+            reply("302 Found", "Location: /mods.html?lang=en\r\n", b""),
+            reply("404 Not Found", "", b"secret internal body"),
+            // Some other service: its text is neither parsed nor echoed.
+            reply(
+                "200 OK",
+                "",
+                b"<html><title>router</title>secret-config</html>",
+            ),
+            // Declares more than 10 MB and sends nothing: refused on the header.
+            reply_declaring("200 OK", 11 * 1024 * 1024),
+        ]);
+        let e = fetch_page_via(&agent(), &origin).unwrap_err();
+        assert!(e.contains("redirect"), "{e}");
+        let e = fetch_page_via(&agent(), &origin).unwrap_err();
+        assert!(e.contains("404") && !e.contains("secret"), "{e}");
+        let e = fetch_page_via(&agent(), &origin).unwrap_err();
+        assert!(e.contains("isn't a GIANTS Dedicated Server"), "{e}");
+        assert!(!e.contains("secret"), "{e}");
+        let e = fetch_page_via(&agent(), &origin).unwrap_err();
+        assert!(e.contains("over 10 MB"), "{e}");
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    /// A response head that declares `len` bytes of body and sends none.
+    fn reply_declaring(status: &str, len: u64) -> Vec<u8> {
+        format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn a_zip_download_lands_in_the_part() {
+        let zip = mod_zip();
+        let (origin, server) = start(vec![reply("200 OK", "", &zip)]);
+        let dir = fresh("ok");
+        let claim = claim_in(&dir);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let progress = |done, total| seen.lock().unwrap().push((done, total));
+        download_to_part_via(&agent(), &origin, "FS25_Foo.zip", &claim, &progress).unwrap();
+        assert_eq!(std::fs::read(claim.path()).unwrap(), zip);
+        let seen = seen.into_inner().unwrap();
+        let len = zip.len() as u64;
+        assert_eq!(seen.first(), Some(&(0, Some(len))));
+        assert_eq!(seen.last(), Some(&(len, Some(len))));
+        let got = server.join().unwrap();
+        assert!(
+            got[0].starts_with("GET /mods/FS25_Foo.zip HTTP/1.1\r\n"),
+            "{}",
+            got[0]
+        );
+        // Dropping the claim without placing the part removes it, as for any download.
+        drop(claim);
+        assert!(files_in(&dir).is_empty());
+    }
+
+    /// Run a download of whatever `answer` is and return its error, after the claim is dropped
+    /// (which is when a failed download's part goes). Asserts nothing is left in the folder.
+    fn refused(answer: Vec<u8>, tag: &str) -> String {
+        let (origin, server) = start(vec![answer]);
+        let dir = fresh(tag);
+        let claim = claim_in(&dir);
+        let e = download_to_part_via(&agent(), &origin, "FS25_Foo.zip", &claim, &|_, _| {})
+            .unwrap_err();
+        drop(claim);
+        let _ = server.join();
+        assert!(files_in(&dir).is_empty(), "{tag}: {:?}", files_in(&dir));
+        e
+    }
+
+    #[test]
+    fn a_download_that_isnt_a_whole_mod_zip_is_refused_and_the_part_removed() {
+        // Not a zip at all (an HTML page, say).
+        let e = refused(reply("200 OK", "", b"<html>nope</html>"), "html");
+        assert!(e.contains("not a valid .zip"), "{e}");
+        // Starts with PK but is cut off.
+        let e = refused(reply("200 OK", "", b"PK\x03\x04 not really"), "pk");
+        assert!(e.contains("isn't a valid .zip"), "{e}");
+        // A zip with no modDesc.xml at its root (it is inside a folder).
+        let nested = zip_of(&[("Foo/modDesc.xml", "<modDesc/>"), ("x.txt", "x")]);
+        let e = refused(reply("200 OK", "", &nested), "nested");
+        assert!(e.contains("no modDesc.xml"), "{e}");
+        let none = zip_of(&[("x.txt", "x")]);
+        let e = refused(reply("200 OK", "", &none), "none");
+        assert!(e.contains("no modDesc.xml"), "{e}");
+    }
+
+    #[test]
+    fn a_download_with_a_wrong_or_missing_length_is_refused_and_the_part_removed() {
+        // The server says 100000 bytes and sends a whole zip, then hangs up: short.
+        let zip = mod_zip();
+        let mut short = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            zip.len() + 100_000
+        )
+        .into_bytes();
+        short.extend_from_slice(&zip);
+        let e = refused(short, "short");
+        // ureq itself fails a body that ends before its Content-Length ("Peer disconnected");
+        // `check_whole` is the second line of defence, tested on its own below.
+        assert!(!e.is_empty());
+        // No Content-Length at all.
+        let mut open = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        open.extend_from_slice(&zip);
+        let e = refused(open, "nolen");
+        assert!(e.contains("how big"), "{e}");
+        // Over the cap, declared: refused before any body.
+        let e = refused(
+            reply_declaring("200 OK", crate::update::MAX_BYTES + 1),
+            "big",
+        );
+        assert!(e.contains("over 4 GB"), "{e}");
+    }
+
+    #[test]
+    fn the_byte_count_must_equal_the_declared_length() {
+        assert!(check_whole(10, 10).is_ok());
+        assert!(check_whole(9, 10).unwrap_err().contains("9 of 10"));
+        assert!(check_whole(11, 10).is_err());
+    }
+
+    #[test]
+    fn a_download_refuses_a_redirect_a_status_and_a_bad_name_without_a_part() {
+        let (origin, server) = start(vec![
+            reply("302 Found", "Location: /mods/FS25_Foo.zip\r\n", b""),
+            reply("404 Not Found", "", b"secret"),
+        ]);
+        let dir = fresh("status");
+        let claim = claim_in(&dir);
+        let e = download_to_part_via(&agent(), &origin, "FS25_Foo.zip", &claim, &|_, _| {})
+            .unwrap_err();
+        assert!(e.contains("redirect"), "{e}");
+        let e = download_to_part_via(&agent(), &origin, "FS25_Foo.zip", &claim, &|_, _| {})
+            .unwrap_err();
+        assert!(e.contains("404") && !e.contains("secret"), "{e}");
+        // A name the policy doesn't fetch is refused before any request.
+        for bad in ["../x.zip", "a/b.zip", "x.txt"] {
+            assert!(download_to_part_via(&agent(), &origin, bad, &claim, &|_, _| {}).is_err());
+        }
+        assert_eq!(server.join().unwrap().len(), 2);
+        // None of these made the part file.
+        assert!(files_in(&dir).is_empty());
+    }
+
+    #[test]
+    fn the_production_fetch_refuses_a_loopback_server_without_connecting() {
+        // `fetch_page` / `download_to_part` use the production agents, which have no loopback
+        // allowance: a server on 127.0.0.1 is refused at resolve time and never sees a request.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let origin = ServerOrigin::parse(&format!("127.0.0.1:{port}")).unwrap();
+        let e = fetch_page(&origin).unwrap_err();
+        assert!(e.contains("no address Silo may connect to"), "{e}");
+        let dir = fresh("prod");
+        let claim = claim_in(&dir);
+        let e = download_to_part(&origin, "FS25_Foo.zip", &claim, &|_, _| {}).unwrap_err();
+        assert!(e.contains("no address Silo may connect to"), "{e}");
+        drop(claim);
+        assert!(files_in(&dir).is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            listener.accept().is_err(),
+            "a production agent connected to loopback"
+        );
     }
 }

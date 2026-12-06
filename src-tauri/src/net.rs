@@ -52,7 +52,7 @@ pub(crate) const MAX_REDIRECTS: usize = 5;
 const API_MAX_REDIRECTS: u32 = 4;
 
 /// Largest body [`RespExt::into_string`] reads (ureq 2's `into_string` limit).
-const STRING_LIMIT: u64 = 10 * 1024 * 1024;
+pub(crate) const STRING_LIMIT: u64 = 10 * 1024 * 1024;
 
 /// A response from one of Silo's agents.
 pub type Response = ureq::http::Response<ureq::Body>;
@@ -81,14 +81,10 @@ fn agent_config(
         .http_status_as_error(false)
 }
 
-/// An agent from `config` that resolves names with [`SiloResolver`] and connects with
-/// [`SiloConnector`].
-fn agent_with(config: Config, public_only: bool) -> Agent {
-    Agent::with_parts(
-        config,
-        SiloConnector::default(),
-        SiloResolver { public_only },
-    )
+/// An agent from `config` that resolves names with [`SiloResolver`] (under `policy`) and
+/// connects with [`SiloConnector`].
+fn agent_with(config: Config, policy: AddrPolicy) -> Agent {
+    Agent::with_parts(config, SiloConnector::default(), SiloResolver { policy })
 }
 
 /// Build an agent with [`agent_config`]'s timeouts, following no redirects.
@@ -97,7 +93,7 @@ pub(crate) fn build_agent(connect: Duration, read: Duration, overall: Option<Dur
         agent_config(connect, read, overall, overall.is_some())
             .max_redirects(0)
             .build(),
-        false,
+        AddrPolicy::Unfiltered,
     )
 }
 
@@ -117,15 +113,26 @@ pub(crate) fn build_guarded_agent(
     read: Duration,
     overall: Option<Duration>,
 ) -> GuardedAgent {
+    guarded_agent(connect, read, overall, true, AddrPolicy::Public)
+}
+
+/// A [`GuardedAgent`] under `policy`: HTTPS only when `https_only`, no automatic redirects.
+fn guarded_agent(
+    connect: Duration,
+    read: Duration,
+    overall: Option<Duration>,
+    https_only: bool,
+    policy: AddrPolicy,
+) -> GuardedAgent {
     // The agent carries the overall cap too, so a fetch with no redirect needs no request-level
     // override (ureq builds a fresh TLS config for every connection a request-level config
     // makes); `get_guarded` still applies one deadline across redirects.
     let config = agent_config(connect, read, overall, overall.is_some())
-        .https_only(true)
+        .https_only(https_only)
         .max_redirects(0)
         .build();
     GuardedAgent {
-        agent: agent_with(config, true),
+        agent: agent_with(config, policy),
         overall,
     }
 }
@@ -138,7 +145,7 @@ fn build_api_agent(connect: Duration, read: Duration, overall: Option<Duration>)
             // For "(redirected from …)" in a status error's text, as ureq 2 wrote it.
             .save_redirect_history(true)
             .build(),
-        false,
+        AddrPolicy::Unfiltered,
     )
 }
 
@@ -201,18 +208,101 @@ pub fn download() -> &'static GuardedAgent {
         .get_or_init(|| build_guarded_agent(Duration::from_secs(10), Duration::from_secs(30), None))
 }
 
+/// For a server set's mods page (a GIANTS dedicated server the user named): the server policy
+/// (see [`get_server`]), a request that hasn't finished in 60 s fails. Use with [`get_server`].
+pub(crate) fn server_page() -> &'static GuardedAgent {
+    static AGENT: OnceLock<GuardedAgent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        guarded_agent(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Some(Duration::from_secs(60)),
+            false,
+            AddrPolicy::Server,
+        )
+    })
+}
+
+/// For a server set's mod zips: [`server_page`]'s policy with [`download`]'s timeouts (no overall
+/// cap, a stalled read fails after 30 s). Use with [`get_server`].
+pub(crate) fn server_download() -> &'static GuardedAgent {
+    static AGENT: OnceLock<GuardedAgent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        guarded_agent(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            None,
+            false,
+            AddrPolicy::Server,
+        )
+    })
+}
+
+/// A server agent for tests that also lets loopback through, so a test server on 127.0.0.1 can
+/// answer. It exists only in test builds (see [`AddrPolicy::ServerWithLoopback`]).
+#[cfg(test)]
+pub(crate) fn test_server_agent(overall: Option<Duration>) -> GuardedAgent {
+    guarded_agent(
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        overall,
+        false,
+        AddrPolicy::ServerWithLoopback,
+    )
+}
+
+/// Which addresses a name may resolve to, per agent.
+///
+/// `ServerWithLoopback` is the one test-only allowance: the variant is `#[cfg(test)]`, so it
+/// does not exist in a non-test build. No production code can name it, and the compiler (a plain
+/// `cargo check`) is what proves that. The statics [`server_page`] / [`server_download`] use
+/// `Server`, and a test pins that they refuse a real loopback listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddrPolicy {
+    /// Whatever the system resolver says (GitHub's API, the catalog).
+    Unfiltered,
+    /// Public addresses only ([`reject_bad_ip`]).
+    Public,
+    /// A server set's origin: public and LAN addresses ([`reject_bad_server_ip`]).
+    Server,
+    /// `Server` plus loopback, for tests against a server on 127.0.0.1.
+    #[cfg(test)]
+    ServerWithLoopback,
+}
+
+impl AddrPolicy {
+    /// Whether a connection to `ip` is allowed. Never called for `Unfiltered`.
+    fn allows(self, ip: IpAddr) -> Result<(), String> {
+        match self {
+            AddrPolicy::Unfiltered => Ok(()),
+            AddrPolicy::Public => reject_bad_ip(ip, false),
+            AddrPolicy::Server => reject_bad_server_ip(ip, false),
+            #[cfg(test)]
+            AddrPolicy::ServerWithLoopback => reject_bad_server_ip(ip, true),
+        }
+    }
+
+    /// What the refusal says when no address is left.
+    fn none_left(self) -> &'static str {
+        match self {
+            AddrPolicy::Public => "it has no public address",
+            _ => "it has no address Silo may connect to",
+        }
+    }
+}
+
 /// Name resolution for every agent, with a failed lookup reported as [`DnsFailed`].
 ///
 /// - Plain agents use the system resolver through ureq's `DefaultResolver`, which honours the
 ///   request's timeouts.
-/// - With `public_only`, Silo looks the name up itself (same system resolver, same timeout
-///   handling), keeps only the addresses [`public_addrs`] allows, and hands ureq at most the
-///   first [`MAX_ADDRS`] of those; ureq connects to nothing else. Filtering before that cap
+/// - With a filtering [`AddrPolicy`], Silo looks the name up itself (same system resolver, same
+///   timeout handling), keeps only the addresses the policy allows ([`public_addrs`] for the
+///   public one), and hands ureq at most the first [`MAX_ADDRS`] of those; ureq connects to nothing else. Filtering before that cap
 ///   (ureq's own resolver stops at 16 answers) keeps a public address that comes after 16
 ///   private ones, as ureq 2 did.
 #[derive(Debug)]
 struct SiloResolver {
-    public_only: bool,
+    policy: AddrPolicy,
 }
 
 /// Most addresses ureq takes from a resolver (`ResolvedSocketAddrs`'s capacity).
@@ -230,7 +320,7 @@ impl Resolver for SiloResolver {
                 .zip(uri.authority())
                 .and_then(|(s, a)| DefaultResolver::host_and_port(s, a))
         };
-        if !self.public_only {
+        if self.policy == AddrPolicy::Unfiltered {
             return match DefaultResolver::default().resolve(uri, config, timeout) {
                 Ok(found) => Ok(found),
                 Err(ureq::Error::Io(e)) => Err(DnsFailed::error(netloc().unwrap_or_default(), e)),
@@ -246,7 +336,8 @@ impl Resolver for SiloResolver {
             return Err(ureq::Error::BadUri(format!("no host and port in {uri}")));
         };
         let all = lookup_within(&netloc, timeout)?;
-        let kept = guarded_addrs(&netloc, all).map_err(|e| DnsFailed::error(netloc, e))?;
+        let kept =
+            policy_addrs(&netloc, all, self.policy).map_err(|e| DnsFailed::error(netloc, e))?;
         let mut out = self.empty();
         for a in kept {
             out.push(a);
@@ -255,13 +346,23 @@ impl Resolver for SiloResolver {
     }
 }
 
+/// What a public-only guarded agent may connect to out of `all`: see [`policy_addrs`].
+#[cfg(test)]
+fn guarded_addrs(netloc: &str, all: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    policy_addrs(netloc, all, AddrPolicy::Public)
+}
+
 /// What a guarded agent may connect to out of `all` (every address a lookup of `netloc`
-/// found): the public ones, at most [`MAX_ADDRS`], filtered before the cap. The cap is ureq 3's
+/// found): the ones `policy` allows, at most [`MAX_ADDRS`], filtered before the cap. The cap is ureq 3's
 /// (a resolver hands over a fixed 16-slot list, for every agent), so a 17th usable answer is
 /// never tried where ureq 2 would have tried it; a known, accepted loss for hosts with more
 /// than 16 addresses.
-fn guarded_addrs(netloc: &str, all: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
-    let mut kept = public_addrs(netloc, |_| Ok(all.clone()))?;
+fn policy_addrs(
+    netloc: &str,
+    all: Vec<SocketAddr>,
+    policy: AddrPolicy,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut kept = allowed_addrs(netloc, |_| Ok(all.clone()), policy)?;
     kept.truncate(MAX_ADDRS);
     Ok(kept)
 }
@@ -459,18 +560,28 @@ impl std::error::Error for DnsFailed {}
 /// Resolve `netloc` (`host:port`) with `lookup` and keep only the addresses the guard allows,
 /// so a public name that resolves to 10.x / 192.168.x / 169.254.x / loopback can't be
 /// reached. Fails when nothing is left.
+#[cfg(test)]
 pub(crate) fn public_addrs(
     netloc: &str,
     lookup: impl Fn(&str) -> io::Result<Vec<SocketAddr>>,
 ) -> io::Result<Vec<SocketAddr>> {
+    allowed_addrs(netloc, lookup, AddrPolicy::Public)
+}
+
+/// [`public_addrs`] for any filtering `policy`.
+fn allowed_addrs(
+    netloc: &str,
+    lookup: impl Fn(&str) -> io::Result<Vec<SocketAddr>>,
+    policy: AddrPolicy,
+) -> io::Result<Vec<SocketAddr>> {
     let kept: Vec<SocketAddr> = lookup(netloc)?
         .into_iter()
-        .filter(|a| reject_bad_ip(a.ip(), false).is_ok())
+        .filter(|a| policy.allows(a.ip()).is_ok())
         .collect();
     if kept.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("refusing {netloc}: it has no public address"),
+            format!("refusing {netloc}: {}", policy.none_left()),
         ));
     }
     Ok(kept)
@@ -838,6 +949,80 @@ pub(crate) fn public_https(url: &Url) -> Result<(), String> {
     validate_outbound_url(url.as_str(), false).map(drop)
 }
 
+/// The third outbound policy, for a server set (a GIANTS dedicated server the user named).
+/// Beside "public https" ([`public_https`] with [`get_guarded`]) and GitHub's, it allows plain
+/// `http` and LAN addresses, so it is as narrow as the server's own surface:
+///
+/// - scheme, host and port are exactly `origin`'s (the origin the user entered; `http` or `https`);
+/// - the path is `/mods.html` (a query is allowed, the canonical URL carries `?lang=en`) or
+///   `/mods/<name>.zip`, where `<name>.zip` passes [`crate::paths::safe_file_name`] and is made
+///   only of ASCII letters, digits, `_`, `-` and `.` (FS25 mod names are; so no `%`-escape or
+///   other spelling of a path separator gets through), with no query;
+/// - no userinfo and no fragment.
+///
+/// Addresses are checked separately, on every address actually connected to
+/// ([`reject_bad_server_ip`]); redirects are refused ([`get_server`]).
+pub(crate) fn server_url_allowed(origin: &Url, url: &Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("only http:// and https:// server addresses are allowed".to_string());
+    }
+    if url.origin() != origin.origin()
+        || !matches!(origin.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("that isn't the server this set belongs to".to_string());
+    }
+    if url.fragment().is_some() {
+        return Err("a server URL can't have a fragment".to_string());
+    }
+    if url.path() == "/mods.html" {
+        return Ok(());
+    }
+    let zip = url
+        .path()
+        .strip_prefix("/mods/")
+        .filter(|name| server_zip_name_ok(name));
+    match zip {
+        Some(_) if url.query().is_none() => Ok(()),
+        _ => Err("Silo only fetches a server's mods page and its mod zips".to_string()),
+    }
+}
+
+/// `name` is a mod zip's file name the server policy fetches: see [`server_url_allowed`].
+fn server_zip_name_ok(name: &str) -> bool {
+    crate::paths::safe_file_name(name).is_ok()
+        && name
+            .strip_suffix(".zip")
+            .is_some_and(|stem| !stem.is_empty())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// GET `url` from the server `origin` names, under the server policy ([`server_url_allowed`]),
+/// with `g` (one of the server agents, which refuses an address the policy doesn't allow before
+/// connecting). No redirect is followed: a 3xx answer is refused ([`refuse_redirect`]), so a
+/// server can't point Silo at another host or path. A 4xx/5xx answer is an error with the URL
+/// and status only, never the body.
+pub(crate) fn get_server(
+    g: &GuardedAgent,
+    origin: &Url,
+    url: &Url,
+) -> Result<Response, FetchError> {
+    server_url_allowed(origin, url).map_err(FetchError::Refused)?;
+    let resp = g
+        .agent
+        .get(url.as_str())
+        .call_checked()
+        .map_err(FetchError::Http)?;
+    refuse_redirect(resp).map_err(|status| {
+        FetchError::Refused(format!(
+            "the server answered with a redirect (error {status}), which Silo doesn't follow"
+        ))
+    })
+}
+
 /// The redirect loop behind [`get_guarded`], with the request injected so it can be tested
 /// without a network. `send(url, same_origin)` performs one request; `same_origin` says
 /// whether `url` has the starting URL's scheme, host and port.
@@ -926,6 +1111,27 @@ pub fn validate_outbound_url(raw: &str, allow_localhost: bool) -> Result<Url, St
 fn is_localhost_name(d: &str) -> bool {
     let d = d.trim_end_matches('.').to_ascii_lowercase();
     d == "localhost" || d.ends_with(".localhost")
+}
+
+/// [`reject_bad_ip`] with the LAN allowed: RFC 1918 (10/8, 172.16/12, 192.168/16) and IPv6
+/// unique-local (fc00::/7), the addresses a friend's or one's own server is on. Everything else
+/// `reject_bad_ip` refuses stays refused (loopback unless `allow_loopback`, link-local with the
+/// cloud-metadata address, CGNAT, unspecified, "this network", broadcast, site-local, an
+/// unreadable NAT64 address), and multicast too. An IPv4-mapped IPv6 address is judged as its
+/// IPv4 address. A NAT64 address reaching a LAN IPv4 stays refused.
+fn reject_bad_server_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
+    let ip = ip.to_canonical();
+    let lan = match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    if lan {
+        return Ok(());
+    }
+    if ip.is_multicast() {
+        return Err("refusing a multicast address".to_string());
+    }
+    reject_bad_ip(ip, allow_loopback)
 }
 
 fn reject_bad_ip(ip: IpAddr, allow_localhost: bool) -> Result<(), String> {
@@ -2192,5 +2398,293 @@ mod tests {
         let resp = get_guarded(&g, &format!("http://{addr}/a.zip"), &slow_check, None).unwrap();
         assert_eq!(resp.into_string().unwrap(), "ok");
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    // ---- the server policy (a server set's origin) ----
+
+    fn server_origin() -> Url {
+        Url::parse("http://192.0.2.10:8370/").unwrap()
+    }
+
+    /// A URL that doesn't even parse (`file://host:port/`) can't be sent, so it is refused too.
+    fn allowed(url: &str) -> Result<(), String> {
+        let url = Url::parse(url).map_err(|e| e.to_string())?;
+        server_url_allowed(&server_origin(), &url)
+    }
+
+    #[test]
+    fn the_server_policy_allows_only_the_page_and_its_zips_on_its_own_origin() {
+        for ok in [
+            "http://192.0.2.10:8370/mods.html",
+            "http://192.0.2.10:8370/mods.html?lang=en",
+            "http://192.0.2.10:8370/mods/FS25_Foo.zip",
+            "http://192.0.2.10:8370/mods/FS25_Foo-2_v1.0.zip",
+        ] {
+            assert!(allowed(ok).is_ok(), "should allow {ok}");
+        }
+        // An https origin is its own origin, and http to it is another one.
+        let https = Url::parse("https://example.com:8443/").unwrap();
+        let page = Url::parse("https://example.com:8443/mods.html?lang=en").unwrap();
+        assert!(server_url_allowed(&https, &page).is_ok());
+        let plain = Url::parse("http://example.com:8443/mods.html").unwrap();
+        assert!(server_url_allowed(&https, &plain).is_err());
+        // A default port is the same port.
+        let o80 = Url::parse("http://example.com/").unwrap();
+        let u80 = Url::parse("http://example.com:80/mods.html").unwrap();
+        assert!(server_url_allowed(&o80, &u80).is_ok());
+    }
+
+    #[test]
+    fn the_server_policy_refuses_other_hosts_ports_paths_and_schemes() {
+        for bad in [
+            // another host, another port, another scheme
+            "http://192.0.2.11:8370/mods.html",
+            "http://192.168.1.1:8370/mods.html",
+            "http://127.0.0.1:8370/mods.html",
+            "http://169.254.169.254:8370/mods.html",
+            "http://192.0.2.10:8371/mods.html",
+            "http://192.0.2.10/mods.html",
+            "https://192.0.2.10:8370/mods.html",
+            // userinfo that would change which host a reader sees
+            "http://192.0.2.10:8370@evil.example.com/mods.html",
+            "http://user:pw@192.0.2.10:8370/mods.html",
+            // another path
+            "http://192.0.2.10:8370/",
+            "http://192.0.2.10:8370/index.html",
+            "http://192.0.2.10:8370/mods.html/",
+            "http://192.0.2.10:8370/Mods.html",
+            "http://192.0.2.10:8370/mods/",
+            "http://192.0.2.10:8370/mods/x",
+            "http://192.0.2.10:8370/mods/x.ZIP",
+            "http://192.0.2.10:8370/mods/.zip",
+            "http://192.0.2.10:8370/mods/a/b.zip",
+            "http://192.0.2.10:8370/mods/../x.zip",
+            "http://192.0.2.10:8370/mods/%2e%2e/x.zip",
+            "http://192.0.2.10:8370/mods/a%2Fb.zip",
+            "http://192.0.2.10:8370/mods/a%5Cb.zip",
+            "http://192.0.2.10:8370/mods/a%20b.zip",
+            "http://192.0.2.10:8370/mods/FS25_Foo.zip/",
+            "http://192.0.2.10:8370/mods/FS25_Foo.zip?x=1",
+            "http://192.0.2.10:8370/mods/FS25_Foo.zip#frag",
+            "http://192.0.2.10:8370/mods.html#frag",
+            "http://192.0.2.10:8370/api/mods/FS25_Foo.zip",
+            // other schemes
+            "file:///etc/passwd",
+            "file://192.0.2.10:8370/mods.html",
+            "ftp://192.0.2.10:8370/mods.html",
+            "ftp://192.0.2.10:8370/mods/FS25_Foo.zip",
+        ] {
+            assert!(allowed(bad).is_err(), "should refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn the_server_address_classifier_allows_lan_and_public_and_refuses_the_rest() {
+        let stub = |answer: &'static str| {
+            move |_: &str| -> io::Result<Vec<SocketAddr>> { Ok(vec![answer.parse().unwrap()]) }
+        };
+        let server = |a: &'static str| allowed_addrs("h:8370", stub(a), AddrPolicy::Server);
+        for ok in [
+            // RFC 1918 and its edges, IPv6 unique-local
+            "10.0.0.1:8370",
+            "10.255.255.254:8370",
+            "172.16.0.1:8370",
+            "172.31.255.255:8370",
+            "192.168.1.5:8370",
+            "[fd00::1]:8370",
+            "[fc00::1]:8370",
+            "[::ffff:192.168.1.1]:8370",
+            // public, including just outside the 172.16/12 block
+            "8.8.8.8:8370",
+            "172.15.255.255:8370",
+            "172.32.0.1:8370",
+            "[2606:4700::1111]:8370",
+            "[::ffff:8.8.8.8]:8370",
+            "[64:ff9b::808:808]:8370",
+        ] {
+            assert!(server(ok).is_ok(), "should allow {ok}");
+        }
+        for bad in [
+            // loopback, v4, v6 and v4-mapped
+            "127.0.0.1:8370",
+            "127.1.2.3:8370",
+            "[::1]:8370",
+            "[::ffff:127.0.0.1]:8370",
+            // link-local, including cloud metadata
+            "169.254.169.254:8370",
+            "169.254.0.1:8370",
+            "[fe80::1]:8370",
+            "[fe80::a9fe:a9fe]:8370",
+            "[::ffff:169.254.169.254]:8370",
+            // CGNAT edges
+            "100.64.0.1:8370",
+            "100.127.255.255:8370",
+            "[::ffff:100.64.0.1]:8370",
+            // unspecified, "this network", broadcast, site-local, multicast
+            "0.0.0.0:8370",
+            "[::]:8370",
+            "0.1.2.3:8370",
+            "255.255.255.255:8370",
+            "[fec0::1234]:8370",
+            "224.0.0.1:8370",
+            "[ff02::1]:8370",
+            // NAT64 of a link-local or LAN address, and the local-use prefix
+            "[64:ff9b::a9fe:a9fe]:8370",
+            "[64:ff9b::c0a8:101]:8370",
+            "[64:ff9b:1::7f00:1]:8370",
+        ] {
+            assert!(server(bad).is_err(), "should refuse {bad}");
+        }
+        // The same addresses stay refused in the public policy: the LAN allowance is the
+        // server policy's alone.
+        let public = |a: &'static str| allowed_addrs("h:443", stub(a), AddrPolicy::Public);
+        assert!(public("192.168.1.5:8370").is_err());
+        assert!(public("[fd00::1]:8370").is_err());
+        // A host with a loopback answer and a LAN one keeps only the LAN one.
+        let kept = allowed_addrs(
+            "mixed:8370",
+            |_: &str| -> io::Result<Vec<SocketAddr>> {
+                Ok(vec![
+                    "127.0.0.1:8370".parse().unwrap(),
+                    "192.168.1.5:8370".parse().unwrap(),
+                    "169.254.169.254:8370".parse().unwrap(),
+                ])
+            },
+            AddrPolicy::Server,
+        )
+        .unwrap();
+        assert_eq!(
+            kept,
+            vec!["192.168.1.5:8370".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn the_test_allowance_adds_loopback_and_nothing_else() {
+        // `ServerWithLoopback` is `#[cfg(test)]`: this test can't run in a build without it, so
+        // that it is absent from production is a compile fact (`cargo check` builds, and would
+        // fail to compile, any non-test use). What is checkable here: it differs from `Server`
+        // by loopback alone.
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(AddrPolicy::Server.allows(ip).is_err(), "{ip}");
+            assert!(AddrPolicy::ServerWithLoopback.allows(ip).is_ok(), "{ip}");
+        }
+        for ip in ["169.254.169.254", "fe80::1", "100.64.0.1", "0.0.0.0", "::"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(AddrPolicy::ServerWithLoopback.allows(ip).is_err(), "{ip}");
+        }
+    }
+
+    #[test]
+    fn the_production_server_agents_refuse_a_loopback_server_before_connecting() {
+        // A real listener on 127.0.0.1: the production agents (not the test one) must refuse it
+        // at resolve time, so nothing ever connects. Also by name, which resolves to loopback.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["127.0.0.1", "localhost"] {
+            let origin = Url::parse(&format!("http://{host}:{port}/")).unwrap();
+            for (name, g) in [("page", server_page()), ("download", server_download())] {
+                let url = origin.join("mods.html").unwrap();
+                let e = get_server(g, &origin, &url).unwrap_err();
+                let text = e.to_string();
+                assert!(
+                    matches!(&e, FetchError::Http(HttpError::Transport(t))
+                        if matches!(t.error(), ureq::Error::Other(o) if o.is::<DnsFailed>())),
+                    "{name} {host}: {text}"
+                );
+                assert!(text.contains("no address Silo may connect to"), "{text}");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        assert!(
+            accept_within(&listener, deadline).is_none(),
+            "a production agent connected to loopback"
+        );
+    }
+
+    #[test]
+    fn the_server_agents_have_the_server_settings() {
+        for g in [server_page(), server_download()] {
+            let c = g.agent.config();
+            assert!(!c.https_only(), "a server may be plain http");
+            assert_eq!(c.max_redirects(), 0);
+            assert!(c.proxy().is_none());
+            assert!(!c.http_status_as_error());
+            assert_eq!(g.agent.config().timeouts().global, g.overall);
+        }
+        assert_eq!(server_page().overall, Some(Duration::from_secs(60)));
+        assert_eq!(server_download().overall, None);
+    }
+
+    #[test]
+    fn a_server_redirect_is_refused_and_not_followed() {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "307 Temporary Redirect",
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = serve(
+                listener,
+                vec![
+                    // A redirect to the same origin and an allowed path is refused all the same.
+                    answer(status, "Location: /mods.html?lang=de\r\n", ""),
+                    answer("200 OK", "", "the page"),
+                ],
+            );
+            let origin = Url::parse(&format!("http://{addr}/")).unwrap();
+            let url = origin.join("mods.html?lang=en").unwrap();
+            let g = test_server_agent(None);
+            let e = get_server(&g, &origin, &url).unwrap_err();
+            assert!(matches!(e, FetchError::Refused(_)), "{e}");
+            assert!(e.to_string().contains("redirect"), "{e}");
+            // Only the first request went out.
+            assert_eq!(server.join().unwrap().len(), 1, "{status}");
+        }
+        // To metadata, too.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = serve(
+            listener,
+            vec![answer(
+                "302 Found",
+                "Location: http://169.254.169.254/latest/meta-data\r\n",
+                "",
+            )],
+        );
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap();
+        let url = origin.join("mods/FS25_Foo.zip").unwrap();
+        let e = get_server(&test_server_agent(None), &origin, &url).unwrap_err();
+        assert!(e.to_string().contains("redirect"), "{e}");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_server_answer_is_returned_and_an_error_status_carries_no_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = serve(
+            listener,
+            vec![
+                answer("200 OK", "", "the page"),
+                answer("404 Not Found", "", "secret internal body"),
+            ],
+        );
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap();
+        let g = test_server_agent(None);
+        let ok = get_server(&g, &origin, &origin.join("mods.html").unwrap()).unwrap();
+        assert_eq!(ok.into_string().unwrap(), "the page");
+        let e = get_server(&g, &origin, &origin.join("mods/FS25_Foo.zip").unwrap()).unwrap_err();
+        assert!(e.to_string().contains("status code 404"), "{e}");
+        assert!(!e.to_string().contains("secret"), "{e}");
+        let got = server.join().unwrap();
+        assert!(got[0].starts_with("GET /mods.html HTTP/1.1"), "{}", got[0]);
+        // A refused URL is never sent.
+        let before = got.len();
+        let e = get_server(&g, &origin, &origin.join("other").unwrap()).unwrap_err();
+        assert!(matches!(e, FetchError::Refused(_)), "{e}");
+        assert_eq!(before, 2);
     }
 }

@@ -812,28 +812,30 @@ pub fn download_to_part<F: Fn(u64, Option<u64>)>(
     fetch_and_validate(url, part, expected_sha256, &on_progress)
 }
 
-fn fetch_and_validate(
-    url: &str,
+/// What [`stream_zip_to_part`] wrote.
+pub(crate) struct Streamed {
+    /// Bytes written to the part.
+    pub done: u64,
+    /// The response's `Content-Length`, when it has a valid one within the cap.
+    pub total: Option<u64>,
+}
+
+/// Stream `resp`'s body into the claim's part file (a new file at the claim's own name: nothing
+/// already there is removed or written into), checking the zip's `PK` magic from the first two
+/// bytes and stopping past `cap` bytes. `on_progress(done, total)` is called at the start and in
+/// ~1 MB steps. Shared by every download that streams a zip into a part (catalog installs, a
+/// server set's mods); the caller then checks the archive itself. On any error dropping the
+/// claim removes the part.
+pub(crate) fn stream_zip_to_part(
+    resp: crate::net::Response,
     claim: &crate::PartClaim,
-    expected_sha256: Option<&str>,
+    cap: u64,
     on_progress: &dyn Fn(u64, Option<u64>),
-) -> Result<(), String> {
-    const CAP: u64 = crate::update::MAX_BYTES;
-    // SSRF guard: the URL is catalog/frontend-influenced. Downloads must be public https —
-    // never a private/loopback host (no dev localhost exception for a mod download). The same
-    // check runs on every redirect, and the download agent never connects to a private address.
-    crate::net::validate_outbound_url(url, false)?;
-    let resp =
-        crate::net::get_guarded(crate::net::download(), url, &crate::net::public_https, None)
-            .map_err(|e| e.to_string())?;
+) -> Result<Streamed, String> {
     let total: Option<u64> = resp
         .header("Content-Length")
         .and_then(|s| s.parse().ok())
-        .filter(|&t| t <= CAP);
-
-    // Errors return early; dropping the claim removes the part (the handle is closed by then).
-    // Always a new file at the claim's own name: nothing already there is removed or written into.
-    let part = claim.path();
+        .filter(|&t| t <= cap);
     let mut file = claim.create().map_err(|e| e.to_string())?;
     let mut reader = resp.into_reader();
 
@@ -857,7 +859,7 @@ fn fetch_and_validate(
             }
         }
         done += n as u64;
-        if done > CAP {
+        if done > cap {
             return Err("This download is over 4 GB, so Silo stopped it.".to_string());
         }
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
@@ -872,24 +874,45 @@ fn fetch_and_validate(
     }
     file.flush().map_err(|e| e.to_string())?;
     drop(file);
+    Ok(Streamed { done, total })
+}
 
-    // Full-archive validation before we admit it to the library. The PK magic above only
-    // proves the first two bytes; a truncated or garbage download can still start with "PK".
-    // Require the central directory to parse AND a modDesc.xml to exist (every real FS mod
-    // has one) — this is what stops "Silo installed a broken mod" reports.
-    {
-        let f = std::fs::File::open(part).map_err(|e| e.to_string())?;
-        let mut ar = zip::ZipArchive::new(f)
-            .map_err(|_| "Downloaded file isn't a valid .zip (corrupt or truncated)".to_string())?;
-        ar.by_name("modDesc.xml").map_err(|_| {
-            "Downloaded archive has no modDesc.xml, so it isn't an FS25 mod.".to_string()
-        })?;
-    }
+/// Full-archive validation before a download is admitted to the library. The PK magic only
+/// proves the first two bytes; a truncated or garbage download can still start with "PK". Require
+/// the central directory to parse AND a `modDesc.xml` at the root (every real FS mod has one):
+/// this is what stops "Silo installed a broken mod" reports.
+pub(crate) fn check_mod_zip(part: &std::path::Path) -> Result<(), String> {
+    let f = std::fs::File::open(part).map_err(|e| e.to_string())?;
+    let mut ar = zip::ZipArchive::new(f)
+        .map_err(|_| "Downloaded file isn't a valid .zip (corrupt or truncated)".to_string())?;
+    ar.by_name("modDesc.xml").map_err(|_| {
+        "Downloaded archive has no modDesc.xml, so it isn't an FS25 mod.".to_string()
+    })?;
+    Ok(())
+}
+
+fn fetch_and_validate(
+    url: &str,
+    claim: &crate::PartClaim,
+    expected_sha256: Option<&str>,
+    on_progress: &dyn Fn(u64, Option<u64>),
+) -> Result<(), String> {
+    const CAP: u64 = crate::update::MAX_BYTES;
+    // SSRF guard: the URL is catalog/frontend-influenced. Downloads must be public https —
+    // never a private/loopback host (no dev localhost exception for a mod download). The same
+    // check runs on every redirect, and the download agent never connects to a private address.
+    crate::net::validate_outbound_url(url, false)?;
+    let resp =
+        crate::net::get_guarded(crate::net::download(), url, &crate::net::public_https, None)
+            .map_err(|e| e.to_string())?;
+    // Errors return early; dropping the claim removes the part (the handle is closed by then).
+    let Streamed { done, total } = stream_zip_to_part(resp, claim, CAP, on_progress)?;
+    check_mod_zip(claim.path())?;
     // Identity: a valid ZIP of the WRONG mod is still the wrong mod. If the catalog has a
     // canonical hash for this exact mod+version, the bytes must match it byte-for-byte —
     // this catches a mismatched/tampered asset before it enters the library.
     if let Some(expected) = expected_sha256 {
-        let got = crate::provenance::sha256_file(part)?;
+        let got = crate::provenance::sha256_file(claim.path())?;
         if !got.eq_ignore_ascii_case(expected) {
             return Err(
                 "Downloaded file doesn't match the catalog's known build for this mod \
