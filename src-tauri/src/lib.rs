@@ -7330,13 +7330,14 @@ async fn collection_import_preview(
 }
 
 /// The outcome for one mod in an apply run.
-#[derive(Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ApplyRow {
     tech_name: String,
     /// The installed filename, when Silo downloaded it this run.
     filename: Option<String>,
-    /// "installed" (downloaded now) · "present" (already had it) · "skipped" (get it
+    /// "installed" (downloaded now) · "updated" (a server set replaced the installed copy;
+    /// the old file went to `backups/`) · "present" (already had it) · "skipped" (get it
     /// yourself / not catalogued) · "failed".
     status: String,
     /// Provenance verdict for what landed: "verified" / "modified" / "unverified".
@@ -7605,6 +7606,118 @@ async fn collection_apply(
     })
     .await
     .map_err(|e| e.to_string())?
+    .map_err(error::AppError::from)
+}
+
+/// Preview a dedicated server's mods page as a mod set: its active mods with how each stands
+/// against `installed`, and the fingerprint the later commands check. Changes nothing.
+#[tauri::command]
+async fn server_set_preview(
+    url: String,
+    installed: Vec<LocalMod>,
+) -> Result<dedi::ServerPreview, error::AppError> {
+    ensure_no_move()?;
+    off_main(move || dedi::preview(&url, &installed, &dedi::fetch_page))
+        .await
+        .map_err(error::AppError::from)
+}
+
+/// Save the previewed server's active mods as a new mod set linked to the server. Returns the
+/// new mod set's id. Refused when the page no longer matches `fingerprint`.
+#[tauri::command]
+async fn server_set_create(
+    app: tauri::AppHandle,
+    url: String,
+    name: String,
+    fingerprint: String,
+) -> Result<i64, error::AppError> {
+    ensure_no_move()?;
+    let db = db_path(&app)?;
+    off_main(move || dedi::create(&db, &url, &name, &fingerprint, &dedi::fetch_page))
+        .await
+        .map_err(error::AppError::from)
+}
+
+/// Re-read a server set's page: what changed against the saved list, and how the server's mods
+/// stand against `installed` now. Changes nothing.
+#[tauri::command]
+async fn server_set_refresh(
+    app: tauri::AppHandle,
+    loadout_id: i64,
+    installed: Vec<LocalMod>,
+) -> Result<dedi::ServerRefresh, error::AppError> {
+    ensure_no_move()?;
+    let db = db_path(&app)?;
+    off_main(move || dedi::refresh(&db, loadout_id, &installed, &dedi::fetch_page))
+        .await
+        .map_err(error::AppError::from)
+}
+
+/// Update a server set's mods and saved list to the page as `server_set_refresh` showed it.
+/// Refused when the page no longer matches `fingerprint`.
+#[tauri::command]
+async fn server_set_apply_refresh(
+    app: tauri::AppHandle,
+    loadout_id: i64,
+    fingerprint: String,
+) -> Result<(), error::AppError> {
+    ensure_no_move()?;
+    let db = db_path(&app)?;
+    off_main(move || dedi::apply_refresh(&db, loadout_id, &fingerprint, &dedi::fetch_page))
+        .await
+        .map_err(error::AppError::from)
+}
+
+const DOWNLOAD_GAME_RUNNING: &str = "Close Farming Simulator 25 first, then download.";
+
+/// Download mods of a server set from its server (`dedi::download`): a missing mod is placed in
+/// the mods folder, an outdated one replaces the installed copy and the old file goes to
+/// `backups/`. Refused while FS25 runs. Emits `server-set:progress`.
+#[tauri::command]
+async fn server_set_download(
+    app: tauri::AppHandle,
+    loadout_id: i64,
+    tech_names: Vec<String>,
+    include_modhub: bool,
+    installed: Vec<LocalMod>,
+    fingerprint: String,
+    root: Option<String>,
+) -> Result<dedi::ServerSetReport, error::AppError> {
+    ensure_no_move()?;
+    let db = db_path(&app)?;
+    let root = primary_root(root)?;
+    let emitter = app.clone();
+    off_main(move || {
+        if gamelaunch::fs25_running() {
+            return Err(DOWNLOAD_GAME_RUNNING.to_string());
+        }
+        let lock =
+            || library_write_within(PLACE_WAIT).map(|g| Box::new(g) as Box<dyn std::any::Any>);
+        let check_new = |dest: &std::path::Path| install_recheck(&root, dest);
+        let progress = |p: ApplyProgress| {
+            let _ = emitter.emit("server-set:progress", p);
+        };
+        dedi::download(
+            &dedi::DownloadReq {
+                db: &db,
+                loadout_id,
+                tech_names: &tech_names,
+                include_modhub,
+                installed: &installed,
+                fingerprint: &fingerprint,
+                root: &root,
+            },
+            &dedi::DownloadIo {
+                fetch: &dedi::fetch_page,
+                download: &dedi::download_to_part,
+                lock: &lock,
+                check_new: &check_new,
+                check_swap: &update_recheck,
+                progress: &progress,
+            },
+        )
+    })
+    .await
     .map_err(error::AppError::from)
 }
 
@@ -8448,6 +8561,11 @@ pub fn run() {
         collection_update,
         collection_import_preview,
         collection_apply,
+        server_set_preview,
+        server_set_create,
+        server_set_refresh,
+        server_set_apply_refresh,
+        server_set_download,
         collections_list,
         collection_delete,
         generate_bridge,

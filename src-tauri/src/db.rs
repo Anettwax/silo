@@ -1371,6 +1371,12 @@ pub fn replace_loadout_mods(
     edits: &[(i64, Vec<String>)],
 ) -> Result<(), String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    replace_mods_in(&tx, edits)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// [`replace_loadout_mods`]' writes on a connection inside the caller's transaction.
+fn replace_mods_in(tx: &Connection, edits: &[(i64, Vec<String>)]) -> Result<(), String> {
     for (id, mods) in edits {
         let name: Option<String> = tx
             .query_row("SELECT name FROM loadout WHERE id = ?1", [id], |r| r.get(0))
@@ -1379,9 +1385,9 @@ pub fn replace_loadout_mods(
         let Some(name) = name else {
             return Err(format!("mod set {id} no longer exists"));
         };
-        write_loadout(&tx, Some(*id), &name, mods, KIND_USER)?;
+        write_loadout(tx, Some(*id), &name, mods, KIND_USER)?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Save an automatic "Before …" snapshot of the active mods, then drop all but the newest
@@ -1605,6 +1611,21 @@ pub fn update_server_set_snapshot(
         return Err(SERVER_SET_GONE.into());
     }
     Ok(())
+}
+
+/// Replace a server set's mods and its stored snapshot and read time in one transaction: both
+/// change or neither does. Refuses a loadout that is gone or isn't a server set.
+pub fn apply_server_set_refresh(
+    conn: &mut Connection,
+    loadout_id: i64,
+    mods: &[String],
+    fetched_at: i64,
+    snapshot: &[crate::dedi::ServerMod],
+) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    replace_mods_in(&tx, &[(loadout_id, mods.to_vec())])?;
+    update_server_set_snapshot(&tx, loadout_id, fetched_at, snapshot)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Remember whether the user opted in to downloading this set's ModHub mods. Refuses a loadout
@@ -2646,6 +2667,40 @@ mod tests {
         put_server_set(&conn, other, "http://g/2", 2, true, &[]).unwrap();
         assert_eq!(list_server_sets(&conn).unwrap().len(), 1);
         assert_eq!(list_server_sets(&conn).unwrap()[0].url, "http://g/2");
+    }
+
+    #[test]
+    fn a_server_refresh_changes_the_mods_and_the_snapshot_together() {
+        let path = temp_db("server_set_refresh");
+        let mut conn = open(&path).unwrap();
+        let id = create_server_set(
+            &mut conn,
+            "S",
+            &["FS25_A".into()],
+            "http://h/",
+            1,
+            false,
+            &[server_mod("FS25_A", "1.0")],
+        )
+        .unwrap();
+        let snap = vec![server_mod("FS25_A", "1.1"), server_mod("FS25_B", "1.0")];
+        apply_server_set_refresh(&mut conn, id, &["FS25_A".into(), "FS25_B".into()], 9, &snap)
+            .unwrap();
+        let got = get_server_set(&conn, id).unwrap().unwrap();
+        assert_eq!((got.snapshot, got.info.fetched_at), (snap, 9));
+        assert_eq!(load_loadouts(&conn)[0].mods.len(), 2);
+
+        // A plain set is refused, and its mods are left as they were (one transaction).
+        let plain = save_loadout(&mut conn, None, "Plain", &["FS25_X".into()]).unwrap();
+        assert!(apply_server_set_refresh(&mut conn, plain, &["FS25_Y".into()], 1, &[]).is_err());
+        let plain_mods = load_loadouts(&conn)
+            .into_iter()
+            .find(|l| l.id == plain)
+            .unwrap()
+            .mods;
+        assert_eq!(plain_mods, vec!["FS25_X".to_string()]);
+        // A set that is gone is refused too.
+        assert!(apply_server_set_refresh(&mut conn, id + 99, &[], 1, &[]).is_err());
     }
 
     #[test]

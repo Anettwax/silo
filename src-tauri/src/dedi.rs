@@ -24,6 +24,7 @@ use crate::paths::safe_file_name;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use url::Url;
 
 /// Most bytes of a mods page Silo reads (the real page is ~1.2 MB).
@@ -264,6 +265,11 @@ impl ServerOrigin {
         Ok(url)
     }
 
+    /// The server's host, without scheme or port.
+    pub fn host(&self) -> String {
+        self.root.host_str().unwrap_or_default().to_string()
+    }
+
     /// The server's scheme, host and port as one string (`http://host:port`, no slash).
     pub fn display(&self) -> String {
         self.root.as_str().trim_end_matches('/').to_string()
@@ -437,8 +443,6 @@ pub struct ServerModStatus {
 /// Compare each server mod with the installed library, one entry per server mod, in the
 /// server's order. Mods match by `tech_name` without regard to case. With several local copies
 /// of a mod, `Present` wins if any is at the server's version.
-// Its first caller is the server-set command (phase 4); until then only the tests use it.
-#[allow(dead_code)]
 pub(crate) fn local_status(
     server_mods: &[ServerMod],
     installed: &[crate::LocalMod],
@@ -473,6 +477,517 @@ pub(crate) fn local_status(
             }
         })
         .collect()
+}
+
+// ---- the server-set commands' logic ----
+//
+// `lib.rs` holds the thin `#[tauri::command]` wrappers. Everything here takes paths and closures
+// instead of an `AppHandle`, so a test can run it against a loopback server and a temp folder.
+// A server set is its active mods: the rows the commands return, the saved mods and the snapshot
+// are the page's active rows; the fingerprint covers every row the page parsed to.
+
+/// Fetches and parses a server's mods page (`fetch_page` in production).
+pub(crate) type FetchPage<'a> = &'a dyn Fn(&ServerOrigin) -> Result<Vec<ServerMod>, String>;
+
+/// Downloads one of the server's zips into a claimed part (`download_to_part` in production).
+pub(crate) type DownloadZip<'a> = &'a dyn Fn(
+    &ServerOrigin,
+    &str,
+    &crate::PartClaim,
+    &dyn Fn(u64, Option<u64>),
+) -> Result<(), String>;
+
+const SERVER_LIST_CHANGED: &str =
+    "The server's list changed since you previewed it. Preview it again before continuing.";
+const NOT_A_SERVER_SET: &str = "That mod set isn't a server set.";
+
+/// SHA-256 (hex) of the parsed list as JSON, in page order. The commands that change anything
+/// refuse when a fresh read of the page doesn't hash to what the preview showed.
+pub(crate) fn fingerprint(mods: &[ServerMod]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let json = serde_json::to_vec(mods).map_err(|e| e.to_string())?;
+    Ok(Sha256::digest(&json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Read the page and refuse it unless it hashes to `expected`.
+fn fetch_checked(
+    origin: &ServerOrigin,
+    fetch: FetchPage,
+    expected: &str,
+) -> Result<Vec<ServerMod>, String> {
+    let mods = fetch(origin)?;
+    if fingerprint(&mods)? != expected {
+        return Err(SERVER_LIST_CHANGED.into());
+    }
+    Ok(mods)
+}
+
+fn active_only(mods: Vec<ServerMod>) -> Vec<ServerMod> {
+    mods.into_iter().filter(|m| m.active).collect()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A server mod with how it stands against the library (the row the UI lists).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServerRow {
+    #[serde(flatten)]
+    pub server_mod: ServerMod,
+    pub status: LocalState,
+    /// Silo may download it under the `include_modhub` the row was computed with.
+    pub downloadable: bool,
+    pub local_version: Option<String>,
+}
+
+fn rows_for(
+    mods: Vec<ServerMod>,
+    installed: &[crate::LocalMod],
+    include_modhub: bool,
+) -> Vec<ServerRow> {
+    let statuses = local_status(&mods, installed, include_modhub);
+    mods.into_iter()
+        .zip(statuses)
+        .map(|(server_mod, s)| ServerRow {
+            server_mod,
+            status: s.status,
+            downloadable: s.downloadable,
+            local_version: s.local_version,
+        })
+        .collect()
+}
+
+/// What `server_set_preview` returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServerPreview {
+    /// The page's canonical address, as saved with the set.
+    pub url: String,
+    /// `http(s)://host:port`.
+    pub origin: String,
+    /// A name for the new set: the server's host.
+    pub default_name: String,
+    pub fingerprint: String,
+    /// The server's active mods, in the page's order. ModHub rows are `downloadable: false`.
+    pub rows: Vec<ServerRow>,
+}
+
+pub(crate) fn preview(
+    url: &str,
+    installed: &[crate::LocalMod],
+    fetch: FetchPage,
+) -> Result<ServerPreview, String> {
+    let origin = ServerOrigin::parse(url)?;
+    let mods = fetch(&origin)?;
+    Ok(ServerPreview {
+        url: origin.page_url().to_string(),
+        origin: origin.display(),
+        default_name: origin.host(),
+        fingerprint: fingerprint(&mods)?,
+        rows: rows_for(active_only(mods), installed, false),
+    })
+}
+
+/// Save the server's active mods as a new mod set linked to `url`. Returns the loadout id.
+pub(crate) fn create(
+    db_path: &Path,
+    url: &str,
+    name: &str,
+    expected: &str,
+    fetch: FetchPage,
+) -> Result<i64, String> {
+    let origin = ServerOrigin::parse(url)?;
+    let mods = active_only(fetch_checked(&origin, fetch, expected)?);
+    let name = match name.trim() {
+        "" => origin.host(),
+        n => n.to_string(),
+    };
+    let names: Vec<String> = mods.iter().map(|m| m.tech_name.clone()).collect();
+    let mut conn = crate::db::open(db_path)?;
+    crate::db::create_server_set(
+        &mut conn,
+        &name,
+        &names,
+        origin.page_url().as_str(),
+        now_ms(),
+        false,
+        &mods,
+    )
+}
+
+/// What `server_set_refresh` returns. Nothing is saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServerRefresh {
+    /// The set's saved list against the page now.
+    pub diff: ServerDiff,
+    /// The server's active mods now, with the set's saved `include_modhub`.
+    pub rows: Vec<ServerRow>,
+    pub include_modhub: bool,
+    pub fingerprint: String,
+}
+
+fn stored_set(
+    conn: &rusqlite::Connection,
+    loadout_id: i64,
+) -> Result<(crate::db::ServerSet, ServerOrigin), String> {
+    let set = crate::db::get_server_set(conn, loadout_id)?.ok_or(NOT_A_SERVER_SET)?;
+    // Re-validated, never trusted as stored.
+    let origin = ServerOrigin::parse(&set.info.url)?;
+    Ok((set, origin))
+}
+
+pub(crate) fn refresh(
+    db_path: &Path,
+    loadout_id: i64,
+    installed: &[crate::LocalMod],
+    fetch: FetchPage,
+) -> Result<ServerRefresh, String> {
+    let conn = crate::db::open(db_path)?;
+    let (set, origin) = stored_set(&conn, loadout_id)?;
+    let mods = fetch(&origin)?;
+    let fp = fingerprint(&mods)?;
+    let active = active_only(mods);
+    Ok(ServerRefresh {
+        diff: diff(&set.snapshot, &active),
+        rows: rows_for(active, installed, set.info.include_modhub),
+        include_modhub: set.info.include_modhub,
+        fingerprint: fp,
+    })
+}
+
+/// Make the set the page's active mods as of the previewed read: its mods, snapshot and read
+/// time change in one transaction.
+pub(crate) fn apply_refresh(
+    db_path: &Path,
+    loadout_id: i64,
+    expected: &str,
+    fetch: FetchPage,
+) -> Result<(), String> {
+    let mut conn = crate::db::open(db_path)?;
+    let (_, origin) = stored_set(&conn, loadout_id)?;
+    let mods = active_only(fetch_checked(&origin, fetch, expected)?);
+    let names: Vec<String> = mods.iter().map(|m| m.tech_name.clone()).collect();
+    crate::db::apply_server_set_refresh(&mut conn, loadout_id, &names, now_ms(), &mods)
+}
+
+/// What `server_set_download` returns. `rows` use `ApplyRow`'s shape; `status` is
+/// `installed` / `updated` / `present` / `skipped` / `failed`.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServerSetReport {
+    pub installed: usize,
+    pub updated: usize,
+    pub present: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub rows: Vec<crate::ApplyRow>,
+}
+
+pub(crate) struct DownloadReq<'a> {
+    pub db: &'a Path,
+    pub loadout_id: i64,
+    pub tech_names: &'a [String],
+    pub include_modhub: bool,
+    pub installed: &'a [crate::LocalMod],
+    pub fingerprint: &'a str,
+    /// Where a mod the library doesn't have yet is placed.
+    pub root: &'a Path,
+}
+
+/// What `download` needs from the app, so a test can stand in for each.
+pub(crate) struct DownloadIo<'a> {
+    pub fetch: FetchPage<'a>,
+    pub download: DownloadZip<'a>,
+    /// The library write lock; the guard is held until placing is done.
+    pub lock: &'a dyn Fn() -> Result<Box<dyn std::any::Any>, String>,
+    /// Asked again under the lock for each new mod's destination (`install_recheck`).
+    pub check_new: &'a dyn Fn(&Path) -> Result<(), String>,
+    /// For a file about to be replaced: refuses anything but a mod zip in the library, and gives
+    /// the current layout (`update_recheck`). Asked before the download and again under the lock.
+    pub check_swap: &'a dyn Fn(&Path) -> Result<crate::organize::Layout, String>,
+    pub progress: &'a dyn Fn(crate::ApplyProgress),
+}
+
+/// A finished replacement download waiting for the library lock.
+struct PendingSwap {
+    row: usize,
+    part: crate::PartClaim,
+    dest: PathBuf,
+}
+
+fn skipped_row(tech_name: &str, filename: Option<&str>, detail: &str) -> crate::ApplyRow {
+    crate::ApplyRow {
+        tech_name: tech_name.to_string(),
+        filename: filename.map(str::to_string),
+        status: "skipped".into(),
+        verdict: None,
+        detail: Some(detail.into()),
+    }
+}
+
+/// Download the requested mods of a server set: a missing one is placed (never over a file), an
+/// outdated one replaces the installed copy through `update::swap` (the old file goes to
+/// `backups/`). Two phases as in `collection_apply`: each download into its own part without the
+/// library lock, then placing under it.
+///
+/// Only a tech_name that is on the fetched page, active there and downloadable under
+/// `include_modhub` is downloaded; any other gets a `skipped` row and no request is made for it.
+pub(crate) fn download(req: &DownloadReq, io: &DownloadIo) -> Result<ServerSetReport, String> {
+    let conn = crate::db::open(req.db)?;
+    let (_, origin) = stored_set(&conn, req.loadout_id)?;
+    let mods = fetch_checked(&origin, io.fetch, req.fingerprint)?;
+    crate::db::set_server_set_include_modhub(&conn, req.loadout_id, req.include_modhub)?;
+    let by_name: HashMap<&str, &ServerMod> =
+        mods.iter().map(|m| (m.tech_name.as_str(), m)).collect();
+    let statuses: HashMap<String, ServerModStatus> =
+        local_status(&mods, req.installed, req.include_modhub)
+            .into_iter()
+            .map(|s| (s.tech_name.clone(), s))
+            .collect();
+
+    let mut seen = HashSet::new();
+    let wanted: Vec<&String> = req.tech_names.iter().filter(|n| seen.insert(*n)).collect();
+    let total = wanted.len();
+    let mut rows: Vec<crate::ApplyRow> = Vec::with_capacity(total);
+    let mut pending: Vec<crate::PendingPlace> = Vec::new();
+    let mut swaps: Vec<PendingSwap> = Vec::new();
+
+    for (i, name) in wanted.into_iter().enumerate() {
+        (io.progress)(crate::ApplyProgress {
+            done: i,
+            total,
+            current: name.clone(),
+        });
+        let (Some(m), Some(st)) = (by_name.get(name.as_str()), statuses.get(name.as_str())) else {
+            rows.push(skipped_row(name, None, "Not on the server's mod list."));
+            continue;
+        };
+        if !m.active {
+            rows.push(skipped_row(name, None, "Not active on the server."));
+            continue;
+        }
+        if !st.downloadable {
+            rows.push(crate::gated_row(name));
+            continue;
+        }
+        match st.status {
+            LocalState::Present => rows.push(crate::present_row(name, &m.file_name)),
+            LocalState::Missing => queue_new(req, io, &origin, m, &mut rows, &mut pending),
+            LocalState::Outdated => queue_swap(req, io, &origin, m, &mut rows, &mut swaps),
+        }
+    }
+
+    // Phase 2, under the lock. Dropping a pending part (any early return) removes its file.
+    if !pending.is_empty() || !swaps.is_empty() {
+        let lock = (io.lock)();
+        let locked = lock.as_ref().map(|_| ()).map_err(String::clone);
+        crate::place_pending(&mut rows, pending, locked.clone(), |d| (io.check_new)(d));
+        for s in swaps {
+            let name = rows[s.row].tech_name.clone();
+            rows[s.row] = match locked.clone().and_then(|()| swap_in(req.db, io, &s)) {
+                Ok(detail) => crate::ApplyRow {
+                    tech_name: name,
+                    filename: s.dest.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    status: "updated".into(),
+                    verdict: None,
+                    detail: Some(detail),
+                },
+                Err(e) => crate::fail_row(&name, e),
+            };
+        }
+        drop(lock);
+    }
+    (io.progress)(crate::ApplyProgress {
+        done: total,
+        total,
+        current: String::new(),
+    });
+
+    let count = |s: &str| rows.iter().filter(|r| r.status == s).count();
+    Ok(ServerSetReport {
+        installed: count("installed"),
+        updated: count("updated"),
+        present: count("present"),
+        skipped: count("skipped"),
+        failed: count("failed"),
+        rows,
+    })
+}
+
+/// Download a mod the library lacks into a part beside where it will go.
+fn queue_new(
+    req: &DownloadReq,
+    io: &DownloadIo,
+    origin: &ServerOrigin,
+    m: &ServerMod,
+    rows: &mut Vec<crate::ApplyRow>,
+    pending: &mut Vec<crate::PendingPlace>,
+) {
+    let name = &m.tech_name;
+    if let Err(e) = safe_file_name(&m.file_name) {
+        rows.push(crate::fail_row(name, e));
+        return;
+    }
+    let dest = req.root.join(&m.file_name);
+    if crate::path_taken(&dest) {
+        rows.push(crate::present_row(name, &m.file_name));
+        return;
+    }
+    let part = match crate::claim_part(&dest, Some(req.db)) {
+        Ok(p) => p,
+        Err(crate::ClaimError::Journal(e)) => {
+            rows.push(crate::fail_row(name, e));
+            return;
+        }
+        Err(crate::ClaimError::Busy(_)) => {
+            rows.push(skipped_row(
+                name,
+                Some(&m.file_name),
+                "Already downloading elsewhere in Silo.",
+            ));
+            return;
+        }
+    };
+    match (io.download)(origin, &m.file_name, &part, &|_, _| {}) {
+        Ok(()) => {
+            pending.push(crate::PendingPlace {
+                row: rows.len(),
+                part,
+                dest,
+                // The server publishes no hash to check against.
+                verdict: "unverified".into(),
+            });
+            rows.push(crate::ApplyRow {
+                tech_name: name.clone(),
+                filename: Some(m.file_name.clone()),
+                status: "installed".into(),
+                verdict: None,
+                detail: None,
+            });
+        }
+        Err(e) => rows.push(crate::fail_row(name, e)),
+    }
+}
+
+/// Download the server's version of a mod the library has at another version, into a part
+/// beside the installed file (the file the webview's installed row names).
+fn queue_swap(
+    req: &DownloadReq,
+    io: &DownloadIo,
+    origin: &ServerOrigin,
+    m: &ServerMod,
+    rows: &mut Vec<crate::ApplyRow>,
+    swaps: &mut Vec<PendingSwap>,
+) {
+    let name = &m.tech_name;
+    let installed = req
+        .installed
+        .iter()
+        .find(|l| l.tech_name.eq_ignore_ascii_case(name));
+    let Some(path) = installed.and_then(|l| l.path.as_deref()) else {
+        rows.push(crate::fail_row(
+            name,
+            "Silo doesn't know where the installed copy is. Rescan and try again.".into(),
+        ));
+        return;
+    };
+    let dest = PathBuf::from(path);
+    let checked = crate::paths::no_traversal(&dest)
+        .and_then(|()| {
+            // The new file takes the installed one's place under its own name, so the server's
+            // file must be the same file name.
+            let have = dest.file_name().map(|n| n.to_string_lossy().into_owned());
+            match have {
+                Some(h) if h.eq_ignore_ascii_case(&m.file_name) => Ok(()),
+                _ => Err(format!(
+                    "The installed copy isn't named {}, so Silo won't replace it with the \
+                     server's file.",
+                    m.file_name
+                )),
+            }
+        })
+        .and_then(|()| (io.check_swap)(&dest));
+    if let Err(e) = checked {
+        rows.push(crate::fail_row(name, e));
+        return;
+    }
+    let part = match crate::claim_part_at(
+        &dest,
+        &crate::update::part_path(&dest),
+        crate::update::PART_SUFFIX,
+        Some(req.db),
+    ) {
+        Ok(p) => p,
+        Err(crate::ClaimError::Journal(e)) => {
+            rows.push(crate::fail_row(name, e));
+            return;
+        }
+        Err(crate::ClaimError::Busy(_)) => {
+            rows.push(skipped_row(
+                name,
+                Some(&m.file_name),
+                "Already downloading elsewhere in Silo.",
+            ));
+            return;
+        }
+    };
+    match (io.download)(origin, &m.file_name, &part, &|_, _| {}) {
+        Ok(()) => {
+            swaps.push(PendingSwap {
+                row: rows.len(),
+                part,
+                dest,
+            });
+            rows.push(crate::ApplyRow {
+                tech_name: name.clone(),
+                filename: Some(m.file_name.clone()),
+                status: "updated".into(),
+                verdict: None,
+                detail: None,
+            });
+        }
+        Err(e) => rows.push(crate::fail_row(name, e)),
+    }
+}
+
+/// Replace the installed file with the downloaded part, under the library lock. Returns what to
+/// tell the user about where the previous version went.
+fn swap_in(db_path: &Path, io: &DownloadIo, s: &PendingSwap) -> Result<String, String> {
+    let layout = (io.check_swap)(&s.dest)?;
+    crate::github::verify_update_identity(s.part.path(), &s.dest)?;
+    let journal_conn = crate::db::open(db_path)?;
+    let journal = crate::scratch::DbJournal(&journal_conn);
+    let mut policy = crate::organize::LinkPolicy::new(&layout).with_journal(&journal);
+    let done = crate::update::swap(&s.dest, s.part.path(), &layout.mods, &mut policy)?;
+    if let Some(flat) = &done.relinked {
+        if let (Ok(conn), Some(name)) = (crate::db::open(db_path), flat.file_name()) {
+            let key = crate::modsroot::canonical_key(&layout.mods);
+            crate::organize::note_zip_projection(
+                &conn,
+                &key,
+                &name.to_string_lossy(),
+                flat,
+                &s.dest,
+            );
+        }
+    }
+    for p in &done.problems {
+        log::warn!("{p}");
+    }
+    Ok(match (&done.backup, done.problems.first()) {
+        (Some(b), None) => format!("The previous version is kept at {}.", b.display()),
+        (_, Some(p)) => p.clone(),
+        (None, None) => "The previous version was not moved to backups.".into(),
+    })
 }
 
 #[cfg(test)]
@@ -1213,5 +1728,434 @@ mod tests {
             listener.accept().is_err(),
             "a production agent connected to loopback"
         );
+    }
+
+    // ---- the server-set commands' logic, against a loopback server and a temp mods folder ----
+
+    use crate::organize::Layout;
+
+    fn mod_zip_with(extra: &str) -> Vec<u8> {
+        zip_of(&[
+            ("modDesc.xml", "<modDesc descVersion=\"100\"/>"),
+            ("extra.txt", extra),
+        ])
+    }
+
+    /// A mods folder with an installed `FS25_Old.zip` (v1.0 bytes) and a database holding a server
+    /// set made from `origin`.
+    struct Env {
+        root: PathBuf,
+        db: PathBuf,
+        layout: Layout,
+        id: i64,
+        origin: ServerOrigin,
+        old_bytes: Vec<u8>,
+    }
+
+    fn env(tag: &str, origin: &ServerOrigin) -> Env {
+        let base = fresh(tag);
+        let root = base.join("mods");
+        std::fs::create_dir_all(&root).unwrap();
+        let old_bytes = mod_zip_with("old");
+        std::fs::write(root.join("FS25_Old.zip"), &old_bytes).unwrap();
+        std::fs::write(root.join("FS25_Same.zip"), mod_zip_with("same")).unwrap();
+        let db = base.join("silo.db");
+        let mut conn = crate::db::open(&db).unwrap();
+        let id = crate::db::create_server_set(
+            &mut conn,
+            "Server",
+            &[],
+            origin.page_url().as_str(),
+            1,
+            false,
+            &[],
+        )
+        .unwrap();
+        Env {
+            layout: Layout::default_for(&root),
+            root,
+            db,
+            id,
+            origin: origin.clone(),
+            old_bytes,
+        }
+    }
+
+    fn page() -> Vec<ServerMod> {
+        let mut inactive = sm("FS25_Inactive", "1.0", "1 MB", false);
+        inactive.active = false;
+        vec![
+            sm("FS25_New", "1.0", "1 MB", false),
+            sm("FS25_Old", "2.0", "1 MB", false),
+            sm("FS25_Same", "1.0", "1 MB", false),
+            sm("FS25_Hub", "1.0", "1 MB", true),
+            inactive,
+        ]
+    }
+
+    fn installed_in(env: &Env) -> Vec<crate::LocalMod> {
+        let at = |tech: &str, v: &str| crate::LocalMod {
+            path: Some(
+                env.root
+                    .join(format!("{tech}.zip"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..local(tech, Some(v))
+        };
+        vec![at("FS25_Old", "1.0"), at("FS25_Same", "1.0")]
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Run `download` with the real zip fetch through a loopback agent, no lock, and the real
+    /// rule for what may be replaced.
+    fn run_download(
+        env: &Env,
+        mods: &[ServerMod],
+        fingerprint: &str,
+        wanted: &[&str],
+        include_modhub: bool,
+        installed: &[crate::LocalMod],
+    ) -> Result<ServerSetReport, String> {
+        let fetch = |_: &ServerOrigin| Ok(mods.to_vec());
+        let dl = |o: &ServerOrigin, f: &str, c: &crate::PartClaim, p: &dyn Fn(u64, Option<u64>)| {
+            download_to_part_via(&agent(), o, f, c, p)
+        };
+        let lock = || Ok(Box::new(()) as Box<dyn std::any::Any>);
+        let check_new = |_: &Path| Ok(());
+        let check_swap = |d: &Path| match crate::update_target_problem(d, &env.layout) {
+            Some(p) => Err(p),
+            None => Ok(env.layout.clone()),
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let progress = |p: crate::ApplyProgress| events.lock().unwrap().push((p.done, p.total));
+        let wanted = names(wanted);
+        let report = download(
+            &DownloadReq {
+                db: &env.db,
+                loadout_id: env.id,
+                tech_names: &wanted,
+                include_modhub,
+                installed,
+                fingerprint,
+                root: &env.root,
+            },
+            &DownloadIo {
+                fetch: &fetch,
+                download: &dl,
+                lock: &lock,
+                check_new: &check_new,
+                check_swap: &check_swap,
+                progress: &progress,
+            },
+        );
+        if report.is_ok() {
+            let events = events.into_inner().unwrap();
+            assert_eq!(events.last().map(|e| e.0), Some(events.last().unwrap().1));
+        }
+        report
+    }
+
+    fn row<'a>(r: &'a ServerSetReport, tech: &str) -> &'a crate::ApplyRow {
+        r.rows.iter().find(|x| x.tech_name == tech).unwrap()
+    }
+
+    #[test]
+    fn a_download_places_a_missing_mod_swaps_an_outdated_one_and_refuses_the_rest() {
+        let new_zip = mod_zip_with("new");
+        let updated_zip = mod_zip_with("updated");
+        let (origin, server) = start(vec![
+            reply("200 OK", "", &new_zip),
+            reply("200 OK", "", &updated_zip),
+        ]);
+        let env = env("cmd_download", &origin);
+        let mods = page();
+        let fp = fingerprint(&mods).unwrap();
+        let r = run_download(
+            &env,
+            &mods,
+            &fp,
+            &[
+                "FS25_New",
+                "FS25_Old",
+                "FS25_Same",
+                "FS25_Hub",
+                "FS25_Nope",
+                "FS25_Inactive",
+                "FS25_New",
+            ],
+            false,
+            &installed_in(&env),
+        )
+        .unwrap();
+
+        // A missing mod lands in the mods folder.
+        assert_eq!(row(&r, "FS25_New").status, "installed");
+        assert_eq!(
+            std::fs::read(env.root.join("FS25_New.zip")).unwrap(),
+            new_zip
+        );
+        // An outdated one is replaced, and the old file is kept in backups/.
+        assert_eq!(row(&r, "FS25_Old").status, "updated");
+        assert_eq!(
+            std::fs::read(env.root.join("FS25_Old.zip")).unwrap(),
+            updated_zip
+        );
+        let backups: Vec<_> = std::fs::read_dir(env.root.join("backups"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), env.old_bytes);
+        // The current version is present; ModHub is skipped (open page) without the opt-in; a
+        // name that isn't on the page or isn't active is refused. No request for any of them.
+        assert_eq!(row(&r, "FS25_Same").status, "present");
+        assert_eq!(row(&r, "FS25_Hub").status, "skipped");
+        assert!(row(&r, "FS25_Hub")
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("direct downloads"));
+        assert!(!env.root.join("FS25_Hub.zip").exists());
+        assert_eq!(row(&r, "FS25_Nope").status, "skipped");
+        assert_eq!(row(&r, "FS25_Inactive").status, "skipped");
+        assert_eq!(r.rows.len(), 6, "a repeated name is one row");
+        assert_eq!(
+            (r.installed, r.updated, r.present, r.skipped, r.failed),
+            (1, 1, 1, 3, 0)
+        );
+        let got = server.join().unwrap();
+        let gets: Vec<_> = got.iter().map(|g| g.lines().next().unwrap()).collect();
+        assert_eq!(
+            gets,
+            [
+                "GET /mods/FS25_New.zip HTTP/1.1",
+                "GET /mods/FS25_Old.zip HTTP/1.1"
+            ]
+        );
+        // No part files are left anywhere, and the choice was saved.
+        let mut left = files_in(&env.root);
+        left.sort();
+        assert_eq!(
+            left,
+            ["FS25_New.zip", "FS25_Old.zip", "FS25_Same.zip", "backups"]
+        );
+        let conn = crate::db::open(&env.db).unwrap();
+        assert!(
+            !crate::db::get_server_set(&conn, env.id)
+                .unwrap()
+                .unwrap()
+                .info
+                .include_modhub
+        );
+    }
+
+    #[test]
+    fn a_modhub_mod_downloads_only_with_the_opt_in_and_the_choice_is_saved() {
+        let zip = mod_zip_with("hub");
+        let (origin, server) = start(vec![reply("200 OK", "", &zip)]);
+        let env = env("cmd_modhub", &origin);
+        let mods = page();
+        let fp = fingerprint(&mods).unwrap();
+        let r = run_download(&env, &mods, &fp, &["FS25_Hub"], true, &installed_in(&env)).unwrap();
+        assert_eq!(row(&r, "FS25_Hub").status, "installed");
+        assert_eq!(std::fs::read(env.root.join("FS25_Hub.zip")).unwrap(), zip);
+        server.join().unwrap();
+        let conn = crate::db::open(&env.db).unwrap();
+        assert!(
+            crate::db::get_server_set(&conn, env.id)
+                .unwrap()
+                .unwrap()
+                .info
+                .include_modhub
+        );
+    }
+
+    #[test]
+    fn a_download_is_refused_when_the_page_changed_since_the_preview() {
+        // No server: nothing may be requested.
+        let origin = ServerOrigin::parse("127.0.0.1:9").unwrap();
+        let env = env("cmd_fp", &origin);
+        let mods = page();
+        let stale = fingerprint(&mods[..2]).unwrap();
+        let e = run_download(&env, &mods, &stale, &["FS25_New"], true, &[]).unwrap_err();
+        assert!(e.contains("changed since you previewed"), "{e}");
+        assert!(!env.root.join("FS25_New.zip").exists());
+        // Refused before the choice was saved.
+        let conn = crate::db::open(&env.db).unwrap();
+        assert!(
+            !crate::db::get_server_set(&conn, env.id)
+                .unwrap()
+                .unwrap()
+                .info
+                .include_modhub
+        );
+        // The same check guards create and apply-refresh.
+        let fetch = |_: &ServerOrigin| Ok(mods.clone());
+        let url = env.origin.page_url();
+        assert!(create(&env.db, url.as_str(), "S", &stale, &fetch)
+            .unwrap_err()
+            .contains("changed since you previewed"));
+        assert!(apply_refresh(&env.db, env.id, &stale, &fetch)
+            .unwrap_err()
+            .contains("changed since you previewed"));
+        assert_eq!(crate::db::list_server_sets(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_replacement_needs_the_installed_file_inside_the_library() {
+        let origin = ServerOrigin::parse("127.0.0.1:9").unwrap();
+        let env = env("cmd_swap_refused", &origin);
+        let mods = page();
+        let fp = fingerprint(&mods).unwrap();
+        let other = fresh("cmd_swap_outside");
+        std::fs::write(other.join("FS25_Old.zip"), mod_zip_with("x")).unwrap();
+        let outside = |p: Option<String>| crate::LocalMod {
+            path: p,
+            ..local("FS25_Old", Some("1.0"))
+        };
+        let wrong_name = env.root.join("FS25_Other.zip");
+        std::fs::write(&wrong_name, mod_zip_with("x")).unwrap();
+        // A real backup file: refused for being in backups/, not for being missing.
+        std::fs::create_dir_all(env.root.join("backups")).unwrap();
+        std::fs::write(env.root.join("backups/FS25_Old.zip"), mod_zip_with("b")).unwrap();
+        for (label, p) in [
+            ("no path", None),
+            (
+                "outside",
+                Some(other.join("FS25_Old.zip").to_string_lossy().into_owned()),
+            ),
+            (
+                "a backup",
+                Some(
+                    env.root
+                        .join("backups")
+                        .join("FS25_Old.zip")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ),
+            (
+                "traversal",
+                Some(format!(
+                    "{}/../FS25_Old.zip",
+                    env.root.join("backups").display()
+                )),
+            ),
+            (
+                "another name",
+                Some(wrong_name.to_string_lossy().into_owned()),
+            ),
+        ] {
+            // The unreachable server would fail a download; the row must fail before that.
+            let r = run_download(&env, &mods, &fp, &["FS25_Old"], false, &[outside(p)]).unwrap();
+            let x = row(&r, "FS25_Old");
+            assert_eq!(x.status, "failed", "{label}: {x:?}");
+            assert!(
+                !x.detail.as_deref().unwrap().contains("connect"),
+                "{label}: {x:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(env.root.join("FS25_Old.zip")).unwrap(),
+            env.old_bytes
+        );
+        assert_eq!(files_in(&env.root.join("backups")), ["FS25_Old.zip"]);
+    }
+
+    #[test]
+    fn a_failed_download_leaves_the_installed_file_and_no_part() {
+        let (origin, server) = start(vec![reply("404 Not Found", "", b"")]);
+        let env = env("cmd_failed", &origin);
+        let mods = page();
+        let fp = fingerprint(&mods).unwrap();
+        let r = run_download(&env, &mods, &fp, &["FS25_Old"], false, &installed_in(&env)).unwrap();
+        assert_eq!(row(&r, "FS25_Old").status, "failed");
+        assert_eq!(r.failed, 1);
+        server.join().unwrap();
+        assert_eq!(
+            std::fs::read(env.root.join("FS25_Old.zip")).unwrap(),
+            env.old_bytes
+        );
+        let mut left = files_in(&env.root);
+        left.sort();
+        assert_eq!(left, ["FS25_Old.zip", "FS25_Same.zip"]);
+    }
+
+    #[test]
+    fn preview_create_refresh_and_apply_work_on_the_active_mods() {
+        let origin = ServerOrigin::parse("192.0.2.10:8370").unwrap();
+        let mut mods = page();
+        let fetch = |_: &ServerOrigin| Ok(mods.clone());
+        let installed = vec![
+            local("FS25_Same", Some("1.0")),
+            local("FS25_Old", Some("1.0")),
+        ];
+
+        let p = preview("192.0.2.10:8370", &installed, &fetch).unwrap();
+        assert_eq!(p.url, "http://192.0.2.10:8370/mods.html?lang=en");
+        assert_eq!(p.origin, "http://192.0.2.10:8370");
+        assert_eq!(p.default_name, "192.0.2.10");
+        assert_eq!(p.fingerprint, fingerprint(&mods).unwrap());
+        let by = |t: &str| p.rows.iter().find(|r| r.server_mod.tech_name == t).unwrap();
+        assert_eq!(p.rows.len(), 4, "inactive mods aren't part of the set");
+        assert_eq!(by("FS25_Same").status, LocalState::Present);
+        assert_eq!(by("FS25_Old").status, LocalState::Outdated);
+        assert_eq!(by("FS25_New").status, LocalState::Missing);
+        assert!(by("FS25_New").downloadable && !by("FS25_Hub").downloadable);
+        // The row serializes flat, with the page's fields beside the status.
+        let json = serde_json::to_value(by("FS25_Old")).unwrap();
+        assert_eq!(json["techName"], "FS25_Old");
+        assert_eq!(json["status"], "outdated");
+        assert_eq!(json["localVersion"], "1.0");
+
+        let db = fresh("cmd_create").join("silo.db");
+        let id = create(&db, "192.0.2.10:8370", "  ", &p.fingerprint, &fetch).unwrap();
+        let conn = crate::db::open(&db).unwrap();
+        let set = crate::db::get_server_set(&conn, id).unwrap().unwrap();
+        assert_eq!(set.info.url, p.url);
+        assert_eq!(set.snapshot.len(), 4);
+        let saved = crate::db::load_loadouts(&conn);
+        assert_eq!(
+            saved[0].name, "192.0.2.10",
+            "an empty name falls back to the host"
+        );
+        assert_eq!(saved[0].mods.len(), 4);
+        assert!(!saved[0].mods.contains(&"FS25_Inactive".to_string()));
+        let _ = origin;
+
+        // Nothing changed on the server: an empty diff.
+        let r = refresh(&db, id, &installed, &fetch).unwrap();
+        assert!(r.diff.added.is_empty() && r.diff.removed.is_empty() && r.diff.changed.is_empty());
+        assert!(!r.include_modhub);
+
+        // The server bumps one mod, drops one and adds one.
+        mods[1].version = "3.0".into();
+        mods.retain(|m| m.tech_name != "FS25_Same");
+        mods.push(sm("FS25_Added", "1.0", "1 MB", false));
+        let fetch2 = |_: &ServerOrigin| Ok(mods.clone());
+        let r = refresh(&db, id, &installed, &fetch2).unwrap();
+        assert_eq!(r.diff.added[0].tech_name, "FS25_Added");
+        assert_eq!(r.diff.removed[0].tech_name, "FS25_Same");
+        assert_eq!(r.diff.changed[0].tech_name, "FS25_Old");
+        assert_eq!(r.fingerprint, fingerprint(&mods).unwrap());
+        // Refresh changed nothing...
+        let set = crate::db::get_server_set(&conn, id).unwrap().unwrap();
+        assert_eq!(set.snapshot.len(), 4);
+        assert_eq!(crate::db::load_loadouts(&conn)[0].mods.len(), 4);
+        // ...applying it does, mods and snapshot together.
+        apply_refresh(&db, id, &r.fingerprint, &fetch2).unwrap();
+        let set = crate::db::get_server_set(&conn, id).unwrap().unwrap();
+        assert!(set.snapshot.iter().any(|m| m.tech_name == "FS25_Added"));
+        let now = crate::db::load_loadouts(&conn)[0].mods.clone();
+        assert!(now.contains(&"FS25_Added".to_string()));
+        assert!(!now.contains(&"FS25_Same".to_string()));
+        // A set that isn't a server set is refused.
+        let mut conn2 = crate::db::open(&db).unwrap();
+        let plain = crate::db::save_loadout(&mut conn2, None, "Plain", &[]).unwrap();
+        assert!(refresh(&db, plain, &installed, &fetch2).is_err());
     }
 }
