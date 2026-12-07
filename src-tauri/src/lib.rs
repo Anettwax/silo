@@ -7609,6 +7609,13 @@ async fn collection_apply(
     .map_err(error::AppError::from)
 }
 
+/// Every server set (its server, last read time and ModHub choice), for badging the mod set rows.
+#[tauri::command]
+async fn server_sets_list(app: tauri::AppHandle) -> Result<Vec<db::ServerSetInfo>, String> {
+    let db = db_path(&app)?;
+    off_main(move || db::list_server_sets(&db::open(&db)?)).await
+}
+
 /// Preview a dedicated server's mods page as a mod set: its active mods with how each stands
 /// against `installed`, and the fingerprint the later commands check. Changes nothing.
 #[tauri::command]
@@ -8561,6 +8568,7 @@ pub fn run() {
         collection_update,
         collection_import_preview,
         collection_apply,
+        server_sets_list,
         server_set_preview,
         server_set_create,
         server_set_refresh,

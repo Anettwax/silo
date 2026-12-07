@@ -55,6 +55,11 @@ import type {
   ImportPlan,
   ApplyReport,
   CollectionProgress,
+  ServerInstalledMod,
+  ServerPreview,
+  ServerRefresh,
+  ServerSetInfo,
+  ServerSetReport,
   BridgeSpec,
 } from "./types";
 
@@ -966,6 +971,55 @@ export function collectionApply(
   file: string | null = null,
 ): Promise<ApplyReport> {
   return invoke<ApplyReport>("collection_apply", { urlOrId, installed, fingerprint, root: null, file });
+}
+
+// ── Server mod sets (a dedicated server's mods page as a mod set) ──
+/** Every server set, to badge its row in My sets. */
+export function serverSetsList(): Promise<ServerSetInfo[]> {
+  return invoke<ServerSetInfo[]>("server_sets_list");
+}
+
+/** Read a server's mods page and show how its active mods stand against the library. Changes nothing. */
+export function serverSetPreview(url: string, installed: ServerInstalledMod[]): Promise<ServerPreview> {
+  return invoke<ServerPreview>("server_set_preview", { url, installed });
+}
+
+/** Save the previewed server's active mods as a new mod set. Returns its id. */
+export function serverSetCreate(url: string, name: string, fingerprint: string): Promise<number> {
+  return invoke<number>("server_set_create", { url, name, fingerprint });
+}
+
+/** Re-read a server set's page: what changed, and how its mods stand now. Changes nothing. */
+export function serverSetRefresh(loadoutId: number, installed: ServerInstalledMod[]): Promise<ServerRefresh> {
+  return invoke<ServerRefresh>("server_set_refresh", { loadoutId, installed });
+}
+
+/** Update the set's mods to the page as `serverSetRefresh` showed it. */
+export function serverSetApplyRefresh(loadoutId: number, fingerprint: string): Promise<void> {
+  return invoke<void>("server_set_apply_refresh", { loadoutId, fingerprint });
+}
+
+/** Download these mods from the set's server (an outdated copy goes to backups/). */
+export function serverSetDownload(
+  loadoutId: number,
+  techNames: string[],
+  includeModhub: boolean,
+  installed: ServerInstalledMod[],
+  fingerprint: string,
+): Promise<ServerSetReport> {
+  return invoke<ServerSetReport>("server_set_download", {
+    loadoutId,
+    techNames,
+    includeModhub,
+    installed,
+    fingerprint,
+    root: null,
+  });
+}
+
+/** Per-mod progress while a server set downloads. */
+export function onServerSetProgress(handler: (p: CollectionProgress) => void): Promise<UnlistenFn> {
+  return listen<CollectionProgress>("server-set:progress", (e) => handler(e.payload));
 }
 
 /**

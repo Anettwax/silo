@@ -571,6 +571,78 @@ export interface CollectionProgress {
   current: string;
 }
 
+// ── Server mod sets (a dedicated server's mods page) ──
+/** One mod row on a server's mods page. */
+export interface ServerMod {
+  fileName: string;
+  techName: string;
+  name: string;
+  version: string;
+  author: string;
+  /** The page's rounded size label ("11.65 MB"). */
+  sizeLabel: string;
+  modhub: boolean;
+  active: boolean;
+}
+export type ServerRowStatus = "present" | "outdated" | "missing";
+/** A server mod and how it stands against your library. */
+export interface ServerRow extends ServerMod {
+  status: ServerRowStatus;
+  /** Silo may download it under the ModHub choice the row was computed with. */
+  downloadable: boolean;
+  localVersion: string | null;
+}
+export interface ServerPreview {
+  /** The page's canonical address, as saved with the set. */
+  url: string;
+  origin: string;
+  defaultName: string;
+  fingerprint: string;
+  rows: ServerRow[];
+}
+export interface ServerChange {
+  techName: string;
+  from: ServerMod;
+  to: ServerMod;
+}
+export interface ServerDiff {
+  added: ServerMod[];
+  removed: ServerMod[];
+  changed: ServerChange[];
+}
+export interface ServerRefresh {
+  diff: ServerDiff;
+  rows: ServerRow[];
+  /** The ModHub choice remembered for the set. */
+  includeModhub: boolean;
+  fingerprint: string;
+}
+/** What the app keeps about a server set (the mod set row's badge). */
+export interface ServerSetInfo {
+  loadoutId: number;
+  url: string;
+  /** When the server's page was last read (unix ms). */
+  fetchedAt: number;
+  includeModhub: boolean;
+}
+/** A library mod as the server set commands take it; `path` is needed to replace an outdated copy. */
+export interface ServerInstalledMod {
+  techName: string;
+  version: string | null;
+  path?: string;
+  size?: number;
+  mtimeMs?: number;
+}
+export interface ServerSetReport {
+  installed: number;
+  updated: number;
+  present: number;
+  skipped: number;
+  failed: number;
+  /** status: "installed" | "updated" | "present" | "skipped" | "failed". */
+  rows: ApplyRow[];
+}
+
 // ── Filltype bridge ──
 export interface BridgeSpec {
   techName: string;

@@ -90,6 +90,7 @@
     archiveAdoptApply,
     type ArchivePreflight,
     openKnownFolder,
+    serverSetsList,
   } from "./lib/api";
   import { ArchiveMove } from "./lib/archiveMove.svelte";
   import { capList, isOnlyLostCancel, modsCount, problemLines, unDot } from "./lib/archiveMoveLogic";
@@ -119,6 +120,7 @@
     GameInfo,
     UpdateRow,
     SourceRow,
+    ServerSetInfo,
   } from "./lib/types";
   import { checkYourselfList, type CheckYourselfRow } from "./lib/sources";
   import {
@@ -261,6 +263,7 @@
   import ShareDialog from "./lib/components/modsets/ShareDialog.svelte";
   import SetMembershipDialog from "./lib/components/modsets/SetMembershipDialog.svelte";
   import OpenSharedTab from "./lib/components/modsets/OpenSharedTab.svelte";
+  import { installedFor } from "./lib/components/modsets/serverSet";
   import SavegamesTab from "./lib/components/modsets/SavegamesTab.svelte";
   import { createModSets } from "./lib/modsets/modSetsStore.svelte";
   import { activeSetLine, saveModStats, stripSetName } from "./lib/modsets/modSets";
@@ -941,6 +944,7 @@
   const libraryTechNames = $derived(new Set(mods.map((m) => m.techName)));
 
   // Each save's user mods (DLC left out) against the library.
+  const installedForServer = $derived(installedFor(mods));
   const saveRows = $derived(savegames.map((s) => ({ s, st: saveModStats(s, libraryTechNames) })));
 
   async function loadSavegames() {
@@ -1198,6 +1202,21 @@
   $effect(() => {
     if (!membershipOpen) untrack(() => (membership = null));
   });
+
+  // Sets linked to a dedicated server (their badge, host and remembered ModHub choice).
+  let serverSets = $state<ServerSetInfo[]>([]);
+  async function loadServerSets() {
+    try {
+      serverSets = await serverSetsList();
+    } catch (e) {
+      reportError(e, "Loading your server sets", { retry: loadServerSets, background: true });
+    }
+  }
+  /** Reload the sets and the server sets (after one was added, refreshed or deleted). */
+  async function reloadSets() {
+    await setStore.load();
+    await loadServerSets();
+  }
 
   /** The Share dialog's set (a saved set, or the active mods). */
   let shareTarget = $state<{ name: string; mods: string[] } | null>(null);
@@ -4010,7 +4029,7 @@
         await loadTags();
         await loadRepos();
         await loadSources();
-        await setStore.load();
+        await reloadSets();
         await loadSavegames();
         await updateGame(detectGame);
         userDir = await userDirPath();
@@ -4750,10 +4769,17 @@
               onSwitch={setStore.switchTo}
               onAdd={setStore.addToActive}
               onUpdate={setStore.updateFromCurrent}
-              onDelete={setStore.remove}
+              onDelete={async (set) => {
+                await setStore.remove(set);
+                await loadServerSets();
+              }}
               onShare={openShare}
               onSaveCurrent={setStore.saveCurrent}
               onOpenShared={() => go("modSets", "open")}
+              {serverSets}
+              installed={installedForServer}
+              onServerSetChanged={reloadSets}
+              onImported={() => void runScan(false)}
             >
               {#snippet after()}
                 <SharedLinks active={activeModRefs} refreshKey={sharedLinksKey} />
