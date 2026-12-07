@@ -127,10 +127,16 @@ fn guarded_agent(
     // The agent carries the overall cap too, so a fetch with no redirect needs no request-level
     // override (ureq builds a fresh TLS config for every connection a request-level config
     // makes); `get_guarded` still applies one deadline across redirects.
-    let config = agent_config(connect, read, overall, overall.is_some())
+    let mut builder = agent_config(connect, read, overall, overall.is_some())
         .https_only(https_only)
-        .max_redirects(0)
-        .build();
+        .max_redirects(0);
+    if !matches!(policy, AddrPolicy::Unfiltered | AddrPolicy::Public) {
+        // A GIANTS dedicated server closes the connection after each response without saying
+        // so, and a pooled connection it closed fails the next request ("Peer disconnected").
+        // Server agents keep no idle connections: every request opens its own.
+        builder = builder.max_idle_connections(0);
+    }
+    let config = builder.build();
     GuardedAgent {
         agent: agent_with(config, policy),
         overall,

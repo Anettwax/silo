@@ -1515,6 +1515,54 @@ mod tests {
     }
 
     #[test]
+    fn back_to_back_downloads_survive_a_server_that_closes_each_connection() {
+        // As a GIANTS server does: no `Connection: close`, and the socket closes a moment after
+        // each response, once ureq has already pooled it as open. A request on that pooled
+        // connection would fail ("Peer disconnected").
+        let zip = mod_zip();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\n\r\n",
+            zip.len()
+        );
+        let answer = [head.as_bytes(), &zip].concat();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = ServerOrigin::parse(&format!("127.0.0.1:{port}")).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut served = 0;
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                stream.write_all(&answer).unwrap();
+                served += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            served
+        });
+        let dir = fresh("closes_each");
+        let agent = agent();
+        for i in 0..3 {
+            let dest = dir.join(format!("FS25_Foo{i}.zip"));
+            let part = dir.join(format!("FS25_Foo{i}.zip.part"));
+            let claim = crate::claim_part_at(&dest, &part, ".part", None).unwrap();
+            download_to_part_via(&agent, &origin, "FS25_Foo.zip", &claim, &|_, _| {})
+                .unwrap_or_else(|e| panic!("download {i}: {e}"));
+        }
+        assert_eq!(server.join().unwrap(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn an_origin_builds_the_page_and_zip_urls() {
         let o = ServerOrigin::parse("192.0.2.10:8370").unwrap();
         assert_eq!(o.page_url().as_str(), CANON);
